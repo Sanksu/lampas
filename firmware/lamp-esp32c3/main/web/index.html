@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Lampas</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="wrap">
+  <header class="hd">
+    <div class="title" id="devTitle">LAMPAS</div>
+    <div class="status" id="status">
+      <span class="dot" id="dot"></span><span id="statusText">连接中…</span>
+    </div>
+  </header>
+
+  <!-- 总开关 -->
+  <section class="master">
+    <div class="masterLabel">
+      <div class="mTitle">总开关</div>
+      <div class="mSub" id="mSub">全部关闭</div>
+    </div>
+    <button class="presetLink" id="selBothBtn" title="两路同时选中（旋钮/方块同步调两路）">双路</button>
+    <label class="switch switchLg">
+      <input type="checkbox" id="swMaster">
+      <span class="slider"></span>
+    </label>
+  </section>
+
+  <!-- 两路灯：点击标题切换 OLED 选中路，拖动实时调光 -->
+  <section class="lamp" id="lamp0" data-idx="0">
+    <div class="row1" data-select="0">
+      <div class="lampName" id="name0">Y</div>
+      <span class="selTag">当前</span>
+    </div>
+    <div class="row2">
+      <input type="range" class="range" id="rng0" min="0" max="100" value="50">
+      <div class="pct"><span id="pct0">50</span><small>%</small></div>
+    </div>
+  </section>
+
+  <section class="lamp" id="lamp1" data-idx="1">
+    <div class="row1" data-select="1">
+      <div class="lampName" id="name1">W</div>
+      <span class="selTag">当前</span>
+    </div>
+    <div class="row2">
+      <input type="range" class="range" id="rng1" min="0" max="100" value="50">
+      <div class="pct"><span id="pct1">50</span><small>%</small></div>
+    </div>
+  </section>
+
+  <!-- 快捷场景预设 -->
+  <section class="presetSec">
+    <div class="presetHd">
+      <span class="presetTitle">场景预设</span>
+      <button class="presetLink" id="presetEditBtn">编辑</button>
+    </div>
+    <div class="presets" id="presets"></div>
+    <div class="presetEditor" id="presetEditor" hidden>
+      <div class="presetRows" id="presetRows"></div>
+      <div class="presetActions">
+        <button class="btn btnSub" id="presetAddBtn">+ 添加预设</button>
+        <button class="btn" id="presetSaveBtn">保存预设</button>
+      </div>
+      <div class="hint" id="presetMsg"></div>
+    </div>
+  </section>
+
+  <!-- 设置：按功能折叠卡片，统一黑白极简控件 -->
+  <details class="net">
+    <summary>设置</summary>
+    <div class="netBody">
+
+      <details class="subSec" open>
+        <summary><span>显示与通道</span><em class="sumBadge" id="dispBadge">Y/W · 15s</em></summary>
+        <div class="subBody">
+          <div class="setRow">
+            <div class="setLabel"><span>调换 Y / W 通道</span><small id="swapMsg">当前顺序：Y / W</small></div>
+            <label class="switch"><input type="checkbox" id="swSwap"><span class="slider"></span></label>
+          </div>
+          <div class="setRow">
+            <div class="setLabel"><span>翻转 OLED 屏幕（180°）</span><small id="flipMsg">当前方向：正常</small></div>
+            <label class="switch"><input type="checkbox" id="swFlip"><span class="slider"></span></label>
+          </div>
+          <div class="field">
+            <span>开屏动画风格（点击即在 OLED 预览）</span>
+            <div class="seg seg3" id="bootStyleSeg">
+              <button type="button" class="segBtn" data-val="0">极简光束</button>
+              <button type="button" class="segBtn" data-val="1">反色胶囊</button>
+              <button type="button" class="segBtn" data-val="2">翻牌光束</button>
+            </div>
+          </div>
+          <div class="field">
+            <span>自动熄屏时间</span>
+            <div class="seg seg3" id="oledSleepSeg">
+              <button type="button" class="segBtn" data-val="5">5 秒</button>
+              <button type="button" class="segBtn" data-val="15">15 秒</button>
+              <button type="button" class="segBtn" data-val="30">30 秒</button>
+              <button type="button" class="segBtn" data-val="60">60 秒</button>
+              <button type="button" class="segBtn" data-val="300">5 分钟</button>
+              <button type="button" class="segBtn" data-val="0">常亮</button>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="subSec">
+        <summary><span>无线遥控（BLE）</span><em class="sumBadge" id="remoteBadge">未绑定</em></summary>
+        <div class="subBody">
+          <div class="hint" id="remoteStatus">状态：未绑定</div>
+          <div id="remoteList"></div>
+          <button class="btn" id="remotePairBtn">配对无线遥控（30s）</button>
+          <button class="btn btnDanger" id="remoteUnbindBtn" hidden>全部解绑</button>
+          <div class="hint" id="remoteMsg">点击配对后，触发遥控器配对广播即可绑定（最多 4 个，旋钮/方块可共存）</div>
+          <div class="setRow">
+            <div class="setLabel"><span>翻面正 / 反</span><small>正面朝上与倒扣</small></div>
+            <select id="remCfgFlip"><option value="1">开灯 / 关灯</option><option value="0">禁用</option></select>
+          </div>
+          <div class="setRow">
+            <div class="setLabel"><span>桌面平放拧</span><small>平放旋转手势</small></div>
+            <select id="remCfgFlat"><option value="1">调当前选中路 (Y/W/双路)</option><option value="2">两路同步调亮</option><option value="3">调冷暖色温</option><option value="4">循环切预设</option><option value="0">禁用</option></select>
+          </div>
+          <div class="setRow">
+            <div class="setLabel"><span>捏起倾斜拧</span><small>斜拿旋转手势</small></div>
+            <select id="remCfgTilt"><option value="3">调冷暖色温</option><option value="2">两路同步调亮</option><option value="1">调当前选中路 (Y/W/双路)</option><option value="4">循环切预设</option><option value="0">禁用</option></select>
+          </div>
+          <div class="setRow">
+            <div class="setLabel"><span>单手掀边一下</span><small>正面翘起回平手势</small></div>
+            <select id="remCfgTap"><option value="1">切换单路 (Y↔W)</option><option value="4">切换单/双路模式</option><option value="2">循环切预设</option><option value="3">翻转开关</option><option value="0">禁用</option></select>
+          </div>
+          <div class="setRow">
+            <div class="setLabel"><span>双击按键</span><small>方块 P0.06 双击</small></div>
+            <select id="remCfgTap3"><option value="2">循环切预设</option><option value="1">切换单路 (Y↔W)</option><option value="4">切换单/双路模式</option><option value="3">翻转开关</option><option value="0">禁用</option></select>
+          </div>
+          <div class="setRow">
+            <div class="setLabel"><span>短按按键</span><small>方块 P0.06 短按</small></div>
+            <select id="remCfgBtn"><option value="4">切换单/双路模式</option><option value="1">切换单路 (Y↔W)</option><option value="2">循环切预设</option><option value="3">翻转开关</option><option value="0">禁用</option></select>
+          </div>
+          <div class="setRow">
+            <div class="setLabel"><span>4 窄边立放</span><small>竖立直达预设 0~3</small></div>
+            <select id="remCfgEdge"><option value="0">禁用（防误触）</option><option value="1">启用预设 0~3</option></select>
+          </div>
+        </div>
+      </details>
+
+      <details class="subSec">
+        <summary><span>Home Assistant（MQTT）</span><em class="sumBadge" id="haBadge">未启用</em></summary>
+        <div class="subBody">
+          <div class="setRow">
+            <div class="setLabel"><span>启用本地 MQTT 自动发现</span><small id="haStatus">状态：未启用</small></div>
+            <label class="switch"><input type="checkbox" id="haEnabled"><span class="slider"></span></label>
+          </div>
+          <div class="subFields" id="haFields" hidden>
+            <label class="field">
+              <span>MQTT 服务器 (Broker IP)</span>
+              <input type="text" id="haHost" autocomplete="off" placeholder="192.168.1.10">
+            </label>
+            <div class="fieldRow2">
+              <label class="field">
+                <span>端口</span>
+                <input type="text" id="haPort" autocomplete="off" placeholder="1883">
+              </label>
+              <label class="field">
+                <span>Discovery 前缀</span>
+                <input type="text" id="haPrefix" autocomplete="off" placeholder="homeassistant">
+              </label>
+            </div>
+            <div class="fieldRow2">
+              <label class="field">
+                <span>用户名（可选）</span>
+                <input type="text" id="haUser" autocomplete="off" placeholder="mqtt_user">
+              </label>
+              <label class="field">
+                <span>密码（留空不变）</span>
+                <input type="password" id="haPass" autocomplete="off" placeholder="••••••••">
+              </label>
+            </div>
+          </div>
+          <button class="btn" id="saveHa">保存 HA 配置</button>
+          <div class="hint" id="haMsg"></div>
+        </div>
+      </details>
+
+      <details class="subSec">
+        <summary><span>名称与上电行为</span><em class="sumBadge" id="bootBadge">恢复上次</em></summary>
+        <div class="subBody">
+          <label class="field">
+            <span>设备名（ASCII ≤ 21 字符）</span>
+            <input type="text" id="devName" autocomplete="off" placeholder="Lampas">
+          </label>
+          <label class="field">
+            <span>设备热点名称 (AP)</span>
+            <input type="text" id="apName" autocomplete="off" maxlength="32" placeholder="Lampas-XXXX">
+          </label>
+          <button class="btn" id="saveName">保存名称</button>
+          <div class="hint" id="nameMsg"></div>
+
+          <div class="field">
+            <span>上电行为</span>
+            <div class="seg seg3" id="bootModeSeg">
+              <button type="button" class="segBtn" data-val="0">恢复上次</button>
+              <button type="button" class="segBtn" data-val="1">自动全开</button>
+              <button type="button" class="segBtn" data-val="2">默认全关</button>
+            </div>
+          </div>
+          <div class="hint" id="bootMsg"></div>
+        </div>
+      </details>
+
+      <details class="subSec">
+        <summary><span>网络</span><em class="sumBadge" id="netBadge">—</em></summary>
+        <div class="subBody">
+          <div class="hint" id="apHint">设备热点：—</div>
+          <button class="btn btnSub" id="scanBtn">扫描周边 WiFi</button>
+          <div class="scanList" id="scanList" hidden></div>
+          <label class="field">
+            <span>WiFi 名称 (SSID)</span>
+            <input type="text" id="ssid" autocomplete="off" placeholder="家里路由器的 WiFi 名">
+          </label>
+          <label class="field">
+            <span>WiFi 密码</span>
+            <input type="password" id="password" autocomplete="off" placeholder="WiFi 密码">
+          </label>
+          <div class="setRow">
+            <div class="setLabel"><span>使用静态 IP</span><small>关闭则使用 DHCP 自动获取</small></div>
+            <label class="switch"><input type="checkbox" id="useStatic"><span class="slider"></span></label>
+          </div>
+          <div class="subFields" id="staticFields" hidden>
+            <label class="field"><span>IP 地址</span><input type="text" id="staticIp" placeholder="192.168.1.50"></label>
+            <div class="fieldRow2">
+              <label class="field"><span>网关</span><input type="text" id="gateway" placeholder="192.168.1.1"></label>
+              <label class="field"><span>子网掩码</span><input type="text" id="netmask" placeholder="255.255.255.0"></label>
+            </div>
+          </div>
+          <div class="setRow">
+            <div class="setLabel"><span>离线使用</span><small>不配 WiFi，关闭配网提示与热点</small></div>
+            <label class="switch"><input type="checkbox" id="offline"><span class="slider"></span></label>
+          </div>
+          <div class="hint" id="offlineWarn" hidden>保存后设备热点将关闭，重新开启请按住旋钮再上电</div>
+          <div class="presetActions">
+            <button class="btn btnDanger" id="clearNet">清除配网</button>
+            <button class="btn" id="saveNet">保存并连接</button>
+          </div>
+          <div class="hint" id="netMsg"></div>
+        </div>
+      </details>
+
+      <details class="subSec">
+        <summary><span>配置备份与恢复</span></summary>
+        <div class="subBody">
+          <div class="hint">导出/导入设备名、预设、OLED、已绑定遥控器与手势映射（不含 WiFi 密码）</div>
+          <div class="presetActions">
+            <button class="btn btnSub" id="cfgExportBtn">导出配置 (.json)</button>
+            <button class="btn" id="cfgImportBtn">导入配置</button>
+          </div>
+          <input type="file" id="cfgFileInput" accept=".json,application/json" hidden>
+        </div>
+      </details>
+
+    </div>
+  </details>
+</main>
+<div class="toast" id="toast" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>

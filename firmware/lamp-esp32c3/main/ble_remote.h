@@ -1,0 +1,18 @@
+// ble_remote.h — ESP32-C3 NimBLE 被动扫描接收端（支持多遥控器：CH592F 旋钮 / nRF52840 手势魔杖等）
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// 启动 NimBLE Observer 被动扫描（初始化失败只降级无线遥控，不影响灯/WiFi/OLED）
+void ble_remote_start(void);
+
+// 配对与多设备绑定管理（供 HTTP /api/remote/* 与 OLED UI 调用）
+void     ble_remote_start_pairing(int duration_sec);
+bool     ble_remote_is_pairing(void);
+int      ble_remote_pairing_remain_sec(void);
+uint32_t ble_remote_bound_id(void);
+size_t   ble_remote_bound_ids(uint32_t *out, size_t max_count);
+bool     ble_remote_unbind_id(uint32_t dev_id);
+bool     ble_remote_unbind(void);
+void     ble_remote_reload_bound(void);

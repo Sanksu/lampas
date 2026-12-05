@@ -1,0 +1,7 @@
+# 分区表 — 4MB flash（最小可用）
+# 本工程把 Web 前端作为 EMBED_FILES 编译进固件，不依赖文件系统，故不建 spiffs 分区。
+# 若日后要放图片/多页资源，可在 factory 之后加 data,spiffs 分区并使用 esp_spiffs 挂载。
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x300000,

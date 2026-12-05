@@ -1,0 +1,30 @@
+# ESP-IDF 编译产物
+build/
+sdkconfig
+sdkconfig.old
+# 本地私有默认值（放 AP 密码等，不进 git）
+sdkconfig.defaults.local
+# 内部文档（审查记录、任务书）：只留在本地，不进仓库
+docs/internal/
+*.bin
+*.elf
+*.map
+*.uf2
+
+# 主机测试产物（tests/run_tests.py 生成）
+tests/build/
+*.exe
+*.o
+
+# 编译缓存
+.vscode/
+*.swp
+*~
+# Python 缓存（tools/gen_font.py 等脚本运行后产生）
+__pycache__/
+*.pyc
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store

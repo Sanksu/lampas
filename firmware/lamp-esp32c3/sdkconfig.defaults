@@ -1,0 +1,51 @@
+# sdkconfig 默认值 — 由 idf.py set-target esp32c3 后应用
+# 用 idf.py build 时会与 sdkconfig 合并。这些是本项目依赖的关键开关。
+
+# --- 目标 ---
+CONFIG_IDF_TARGET="esp32c3"
+
+# --- Flash ---
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# --- 自定义分区 ---
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+
+# --- Wi-Fi ---
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+
+# --- BLE 无线旋钮接收（NimBLE Observer + Wi-Fi/BLE 软件共存）---
+# 注意：ESP-IDF v5.4.1 的 NimBLE ble_gap.c 在同时关闭 Central/Peripheral/Broadcaster 时
+# 存在条件编译缺陷，故保留默认角色仅把最大连接数压到 1 省内存，运行时只启动被动扫描。
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+
+# --- HTTP server ---
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=512
+# WebSocket 支持（http_server.c 用到 httpd_ws_*）
+CONFIG_HTTPD_WS_SUPPORT=y
+
+# --- LwIP ---
+# DNS 应答占 1 个 socket；HTTP 服务器最多 7 个 + WebSocket 客户端，留足余量
+CONFIG_LWIP_MAX_SOCKETS=16
+
+# --- 控制台 ---
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+# --- 日志 ---
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# --- 任务栈 ---
+CONFIG_FREERTOS_HZ=1000
+
+# --- 编译优化 ---
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y

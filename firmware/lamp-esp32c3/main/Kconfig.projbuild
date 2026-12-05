@@ -1,0 +1,21 @@
+menu "Lamp 配置"
+
+    config LAMP_AP_PASSWORD
+        string "设备热点 (AP) 的 WPA2 密码（8~63 位）"
+        default "password"
+        help
+            设备启动后广播的 AP 热点密码，8~63 位（WPA2 要求至少 8 位）。
+            超出范围都会编译失败（wifi_mgr.c 里有 _Static_assert 拦截）：
+            短于 8 位时驱动会返回 ESP_ERR_WIFI_PASSWORD 导致设备反复重启；
+            驱动的密码字段只有 64 字节，超过 63 位时拷贝会截掉结尾的空字符。
+
+            本项故意不写进 sdkconfig.defaults：仓库里只保留上面的默认占位值，
+            实际密码请在本地 sdkconfig（已被 .gitignore 排除）里覆盖，
+            或在 menuconfig 中填写，避免真实密码进入 git 历史。
+            也可以放进 sdkconfig.defaults.local（已在 .gitignore），但要在第一次构建之前创建，
+            因为它只在生成 sdkconfig 时被套用，详见 README「网络」一节。
+
+            警告：默认密码是公开的，不修改的话附近任何人都能连上设备热点，
+            控制灯、修改 WiFi 设置。第一次构建前务必换成自己的密码。
+
+endmenu

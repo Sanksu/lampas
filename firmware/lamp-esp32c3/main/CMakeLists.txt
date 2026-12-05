@@ -1,0 +1,43 @@
+# main 组件 — 应用主程序
+# Web 前端资源以 EMBED_FILES 方式编译进固件（无需文件系统）
+idf_component_register(
+    SRCS
+        "main.c"
+        "app_state.c"
+        "led_pwm.c"
+        "ec11.c"
+        "oled_fb.c"
+        "oled_ssd1306.c"
+        "oled_ui.c"
+        "wifi_mgr.c"
+        "http_server.c"
+        "ui_task.c"
+        "font6x8.c"
+        "anim.c"
+        "captive_portal.c"
+        "dns_answer.c"
+        "ble_remote.c"
+        "ha_mqtt_proto.c"
+        "ha_mqtt.c"
+    INCLUDE_DIRS "."
+    EMBED_FILES
+        "web/index.html.gz"
+        "web/app.js.gz"
+        "web/style.css.gz"
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_netif
+        esp_http_server
+        esp_timer
+        driver
+        esp_driver_ledc
+        esp_driver_gpio
+        esp_driver_i2c
+        json
+        log
+        lwip
+        bt
+        mqtt
+        common
+)

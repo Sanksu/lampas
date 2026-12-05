@@ -1,0 +1,53 @@
+name: Release
+
+# 镜像标签已查证：https://hub.docker.com/r/espressif/idf/tags 中存在 v5.4.1
+# merge_bin 与 @flash_args 的用法依据（官方文档）：
+# https://docs.espressif.com/projects/esptool/en/latest/esp32c3/esptool/basic-commands.html#merge-binaries-for-flashing-merge-bin
+# flash_args 由 IDF 构建生成，ESP32-C3 的分区偏移为 0x0 bootloader / 0x8000 分区表 / 0x10000 应用
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: 构建并发布
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.1
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 编译
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd firmware/lamp-esp32c3
+          idf.py set-target esp32c3
+          idf.py build
+
+      - name: 合并整包固件
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          # build/flash_args 由 IDF 构建生成，含各分区的烧录偏移和 flash 参数。
+          # merge_bin 从最低偏移（0x0 的 bootloader）开始拼接，输出可整体烧到 0x0。
+          cd firmware/lamp-esp32c3/build
+          esptool.py --chip esp32c3 merge_bin -o ../../../esp32c3-full.bin @flash_args
+
+      - name: 收集产物
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp esp32c3-full.bin dist/
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: ${{ github.ref_name }}
+          body_path: .github/release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            dist/esp32c3-full.bin

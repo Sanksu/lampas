@@ -1,0 +1,36 @@
+name: CI
+
+# 镜像标签已查证：https://hub.docker.com/r/espressif/idf/tags 中存在 v5.4.1
+# 容器内的 IDF 环境不会自动进入每个 run 步骤，需先 source export.sh
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: 固件编译（ESP-IDF v5.4.1）
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.1
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 编译
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd firmware/lamp-esp32c3
+          idf.py set-target esp32c3
+          idf.py build
+
+  host-tests:
+    name: 主机测试（gcc + python3）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 运行主机测试
+        run: python3 tests/run_tests.py
