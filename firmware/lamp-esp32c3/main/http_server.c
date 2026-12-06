@@ -2,8 +2,9 @@
 // API：
 //   GET  /api/state              → {"lamp":[{on,pct}x2],"allOn":bool,"selected":0,"ap":"...","ip":"...","sta":bool}
 //                                  lamp[i].on 是"实际点亮"（master && on），不是 lamp.on 原值
-//   POST /api/lamp?idx=0&pct=60  → 设亮度（>0 会打开总开关并点亮该路；两路都为 0 自动关总开关）
+//   POST /api/lamp?idx=0&pct=60  → 设单路亮度（>0 会打开总开关并点亮该路；两路都为 0 自动关总开关）
 //   POST /api/lamp?idx=0&on=1    → 单路开关（开时一并打开总开关并恢复 prev_pct）
+//   POST /api/lamp?p0=80&p1=15   → 双路原子设亮度（单次加锁、两路同帧渐变 + 单次 WS 广播）
 //   POST /api/master?on=1        → 总开关（两路 pct 全 0 时各给 1%）
 //   POST /api/select?idx=1       → 切选中路
 //   GET  /api/net                → 网络配置读取（不含密码）
@@ -262,12 +263,30 @@ static bool query_int_strict(httpd_req_t *req, const char *key, int *out, bool *
 static esp_err_t api_lamp_post(httpd_req_t *req)
 {
     ui_touch();   // 网页操作也算“有操作”，唤醒 OLED
+
+    // 支持双路原子设亮度：POST /api/lamp?p0=80&p1=15（预设切换/色温联动同帧同步渐变）
+    bool bad = false;
+    int p0 = 0, p1 = 0;
+    bool has_p0 = query_int_strict(req, "p0", &p0, &bad);
+    if (bad) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad p0"); return ESP_FAIL; }
+    bool has_p1 = query_int_strict(req, "p1", &p1, &bad);
+    if (bad) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad p1"); return ESP_FAIL; }
+    if (has_p0 || has_p1) {
+        if (!has_p0 || !has_p1 || p0 < 0 || p0 > 100 || p1 < 0 || p1 > 100) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad p0/p1");
+            return ESP_FAIL;
+        }
+        app_state_set_both_pct(p0, p1);
+        send_state_json(req);
+        return ESP_OK;
+    }
+
     int idx = query_int(req, "idx", -1);
     if (idx < 0 || idx >= LAMP_COUNT) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad idx");
         return ESP_FAIL;
     }
-    bool has_pct = false, has_on = false, bad = false;
+    bool has_pct = false, has_on = false;
     int pct = 0, on = 0;
     has_pct = query_int_strict(req, "pct", &pct, &bad);
     if (bad) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad pct"); return ESP_FAIL; }

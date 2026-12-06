@@ -38,6 +38,9 @@ void app_state_snapshot(app_state_t *out);
 // 设置某路亮度（0..100）：>0 时更新记忆亮度、点亮该路并打开总开关；调到 0 只置该路不亮（不清 on）。
 // 两路 pct 都为 0 时自动关总开关。
 bool app_state_set_pct(int idx, int pct);
+// 原子设置两路亮度（0..100）：单次加锁、单次回调（双路同步渐变 + 单次 WS 广播）；
+// 任一路 >0 会打开总开关（即使关灯前原 pct 恰与目标相同也会点亮），全 0 则自动关总开关。
+bool app_state_set_both_pct(int pct0, int pct1);
 // 开/关某路；开时若 master 关则一并打开 master，并恢复记忆亮度
 bool app_state_set_on(int idx, bool on);
 // 切换开/关
@@ -137,6 +140,9 @@ bool app_state_device_name_valid(const char *name);
 
 // 立即把当前状态写入 NVS（关机/长按时调用）
 void app_state_flush_now(void);
+
+// 延迟指定毫秒后在主循环落盘（用于开关灯渐亮/渐灭期间，避免 Flash 写入阻塞导致渐变首帧卡顿）
+void app_state_flush_soon(uint32_t delay_ms);
 
 // 由主循环周期调用：状态有改动且稳定超过 5s 时到期落盘（失败带退避重试）
 void app_state_persist_tick(void);

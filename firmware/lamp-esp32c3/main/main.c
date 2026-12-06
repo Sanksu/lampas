@@ -95,11 +95,14 @@ void app_main(void)
         bool want_breath = wifi_mgr_unprovisioned() && !wifi_mgr_offline_mode() &&
                            !app_state_master_on();
         if (want_breath) {
-            // 用 µs 计时器而非 tick 计数：10ms 循环下 tick 粒度会把相位量化出可见台阶
-            led_pwm_breath_tick((uint32_t)(esp_timer_get_time() / 1000));
-            s_breathing = true;
+            // 关灯渐灭未完成前先让渐灭走完，再从最暗谷底平滑进入呼吸
+            if (!led_pwm_is_fading()) {
+                // 用 µs 计时器而非 tick 计数：10ms 循环下 tick 粒度会把相位量化出可见台阶
+                led_pwm_breath_tick((uint32_t)(esp_timer_get_time() / 1000));
+                s_breathing = true;
+            }
         } else if (s_breathing) {
-            // 刚退出呼吸 → 按当前状态重写一次 PWM，恢复正常亮度/熄灭
+            // 刚退出呼吸 → 按当前状态重写一次 PWM，从当前呼吸亮度平滑过渡到目标亮度
             s_breathing = false;
             on_state_changed();
         }

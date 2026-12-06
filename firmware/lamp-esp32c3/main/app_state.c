@@ -24,6 +24,7 @@ static SemaphoreHandle_t s_lock;
 static state_change_cb_t s_cb;
 static bool     s_dirty = false;
 static int64_t  s_last_change_us = 0;
+static int64_t  s_flush_due_us = 0;     // 延迟快速落盘截止时刻（0 = 走默认 5s 合并窗口）
 static int64_t  s_next_try_us = 0;      // 落盘失败后的下次重试时间（退避）
 static int      s_fail_count = 0;       // 连续失败次数
 static bool     s_lamp_swap = false;    // 通道 Y/W 位置调换缓存（NVS 键 "swap"）
@@ -105,6 +106,11 @@ void app_state_init(void)
         ESP_LOGE(TAG, "state mutex create failed, aborting");
         abort();
     }
+    s_dirty = false;
+    s_last_change_us = 0;
+    s_flush_due_us = 0;
+    s_next_try_us = 0;
+    s_fail_count = 0;
     load_from_nvs();
 
     // 加载通道 Y/W 位置调换、OLED 翻转、开屏风格与熄屏时间
@@ -153,6 +159,7 @@ static void mark_changed(void)
 {
     s_dirty = true;
     s_last_change_us = esp_timer_get_time();
+    s_flush_due_us = 0;
 }
 
 bool app_state_set_pct(int idx, int pct)
@@ -196,6 +203,47 @@ bool app_state_set_pct(int idx, int pct)
         }
         mark_changed();
     }
+    unlock();
+    if (changed) notify();
+    return changed;
+}
+
+bool app_state_set_both_pct(int pct0, int pct1)
+{
+    int targets[LAMP_COUNT] = { pct0, pct1 };
+    for (int i = 0; i < LAMP_COUNT; i++) {
+        if (targets[i] < 0) targets[i] = 0;
+        if (targets[i] > 100) targets[i] = 100;
+    }
+
+    bool any_lit = false;
+    for (int i = 0; i < LAMP_COUNT; i++) {
+        if (targets[i] > 0) { any_lit = true; break; }
+    }
+
+    bool changed = false;
+    lock();
+    for (int i = 0; i < LAMP_COUNT; i++) {
+        uint8_t tp = (uint8_t)targets[i];
+        bool ton = (tp > 0);
+        if (s_st.lamp[i].pct != tp) {
+            s_st.lamp[i].pct = tp;
+            changed = true;
+        }
+        if (tp > 0 && s_st.lamp[i].prev_pct != tp) {
+            s_st.lamp[i].prev_pct = tp;
+            changed = true;
+        }
+        if (s_st.lamp[i].on != ton) {
+            s_st.lamp[i].on = ton;
+            changed = true;
+        }
+    }
+    if (s_st.master != any_lit) {
+        s_st.master = any_lit;
+        changed = true;
+    }
+    if (changed) mark_changed();
     unlock();
     if (changed) notify();
     return changed;
@@ -304,9 +352,18 @@ void app_state_flush_now(void)
     lock();
     if (write_to_nvs_locked()) {
         s_dirty = false;
+        s_flush_due_us = 0;
         s_fail_count = 0;
         s_next_try_us = 0;
     }
+    unlock();
+}
+
+void app_state_flush_soon(uint32_t delay_ms)
+{
+    lock();
+    s_dirty = true;
+    s_flush_due_us = esp_timer_get_time() + (int64_t)delay_ms * 1000LL;
     unlock();
 }
 
@@ -314,11 +371,13 @@ void app_state_persist_tick(void)
 {
     lock();
     int64_t now = esp_timer_get_time();
-    if (s_dirty &&
-        (now - s_last_change_us) > PERSIST_DELAY_US &&
-        now >= s_next_try_us) {
+    bool due = (s_flush_due_us > 0)
+                   ? (now >= s_flush_due_us)
+                   : ((now - s_last_change_us) > PERSIST_DELAY_US);
+    if (s_dirty && due && now >= s_next_try_us) {
         if (write_to_nvs_locked()) {
             s_dirty = false;
+            s_flush_due_us = 0;
             s_fail_count = 0;          // 成功，退避清零
             s_next_try_us = 0;
         } else {

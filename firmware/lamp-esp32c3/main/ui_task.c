@@ -6,6 +6,7 @@
 #include "ui_task.h"
 #include "app_config.h"
 #include "app_state.h"
+#include "dim_ctrl.h"
 #include "wifi_mgr.h"
 #include "ble_remote.h"
 #include "ec11.h"
@@ -40,6 +41,7 @@ static bool      s_has_flushed = false;
 static int       s_last_contrast = -1;
 static int       s_last_oled_flip = -1;
 static volatile bool s_replay_boot_req = false;
+static dim_stepper_t s_ec11_stepper;
 
 bool ui_boot_key_held(void) { return ec11_boot_key_held(); }
 
@@ -163,25 +165,19 @@ static void handle_ec11(ec11_event_t e)
     switch (e) {
     case EC11_EVT_ROTATE_CW:
     case EC11_EVT_ROTATE_CCW: {
+        int delta = (e == EC11_EVT_ROTATE_CW) ? 1 : -1;
         app_state_t st;
         app_state_snapshot(&st);
-        int start = (st.selected == LAMP_SEL_BOTH) ? 0 : st.selected;
-        int end   = (st.selected == LAMP_SEL_BOTH) ? (LAMP_COUNT - 1) : st.selected;
-        for (int idx = start; idx <= end; idx++) {
-            int cur = st.lamp[idx].pct;
-            int pct;
-            // 档位对齐：0 <-> 1 <-> 5 <-> 10 <-> 15 ... <-> 100（1% 夜灯档 + 整 5% 对齐）
-            if (e == EC11_EVT_ROTATE_CW) {
-                if (cur == 0)     pct = 1;
-                else if (cur < 5) pct = 5;
-                else              pct = ((cur / 5) + 1) * 5;
-            } else {
-                if (cur <= 1)     pct = 0;
-                else if (cur <= 5) pct = 1;
-                else              pct = ((cur - 1) / 5) * 5;
-            }
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
+        if (!st.master && delta < 0) break; // 关灯态逆时针误碰不误开灯（与无线遥控一致）
+        float rate = dim_stepper_record(&s_ec11_stepper, delta, esp_timer_get_time() / 1000);
+        if (st.selected == LAMP_SEL_BOTH) {
+            int p0 = 0, p1 = 0;
+            dim_stepper_apply_dual(&s_ec11_stepper, st.lamp[0].pct, st.lamp[1].pct,
+                                   delta, rate, &p0, &p1);
+            app_state_set_both_pct(p0, p1);
+        } else {
+            int idx = st.selected;
+            int pct = dim_stepper_apply(st.lamp[idx].pct, delta, rate);
             app_state_set_pct(idx, pct);
         }
         break;
@@ -195,7 +191,7 @@ static void handle_ec11(ec11_event_t e)
     case EC11_EVT_LONG_PRESS: {
         bool next_master = !app_state_master_on();
         app_state_set_all(next_master);
-        app_state_flush_now();
+        app_state_flush_soon(600);
         break;
     }
     default:
@@ -205,6 +201,7 @@ static void handle_ec11(ec11_event_t e)
 
 static void ui_task(void *arg)
 {
+    dim_stepper_init(&s_ec11_stepper);
     s_oled_ok = oled_init();
     s_ec11_ok = ec11_init();
     ESP_LOGI(TAG, "UI up: oled=%d ec11=%d", s_oled_ok, s_ec11_ok);

@@ -4,7 +4,7 @@
 
 ## 功能
 
-- **双路调光与显示**：20 kHz Gamma 2.2 平滑调光（支持 `Y` / `W` 单路与双路同步调节），搭配 0.91" 128×32 OLED 弹簧动效、开屏风格切换与可配置熄屏时间。
+- **双路调光与显示**：25 kHz Gamma 2.2 感知空间平滑渐变调光（支持 `Y` / `W` 单路、双路保比例同步与速度自适应步进），搭配 0.91" 128×32 OLED 弹簧动效、开屏风格切换与可配置熄屏时间。
 - **Web 控制台与离线模式**：实时 WebSocket 状态同步、8 组自定义场景预设、完整 JSON 配置导入/导出；支持纯本地离线使用。
 - **生态接入**：内置 Home Assistant 本地 MQTT Discovery（主灯色温 + 双单路实体），另提供本地 MCP Server 对接 OpenClaw / Hermes 等 Agent。
 - **可选 BLE 无线遥控**：基于无连接广播协议，最多同时绑定 4 台遥控器，支持网页 30 秒配对、单设备解绑与手势在线重映射。
@@ -58,7 +58,7 @@ esptool.py --chip esp32c3 -p <串口> write_flash 0x0 esp32c3-full.bin
 3. **更新前端页面**：修改 `firmware/lamp-esp32c3/main/web/` 后，在仓库根目录执行 `python3 tools/gzip_web.py` 重新生成 `.gz` 再编译。
 
 ### 宿主机回归测试
-在 PC 上用 `gcc` 和 `python3` 运行全部纯逻辑测试（状态机、Wi-Fi 退避、DNS、OLED 动效、BLE 协议、HA MQTT 与遥控状态机）：
+在 PC 上用 `gcc` 和 `python3` 运行全部纯逻辑测试（状态机、调光渐变与自适应步进、Wi-Fi 退避、DNS、OLED 动效、BLE 协议、HA MQTT 与遥控状态机）：
 ```bash
 python3 tests/run_tests.py
 ```

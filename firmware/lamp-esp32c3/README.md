@@ -44,7 +44,7 @@ Lampas 台灯主板固件独立工程，负责两路 20 kHz PWM 调光（LGS6304
 ## 局域网 HTTP & WebSocket 接口
 
 - `GET  /api/state` · `WS /ws`：实时状态读取与推送
-- `POST /api/master?on=0|1` · `POST /api/lamp?idx=0|1&pct=0..100` · `POST /api/select?idx=0|1|2`
+- `POST /api/master?on=0|1` · `POST /api/lamp?idx=0|1&pct=0..100` / `?p0=0..100&p1=0..100` · `POST /api/select?idx=0|1|2`
 - `POST /api/swap?swap=0|1` · `POST /api/oled/flip?flip=0|1` · `POST /api/oled/boot?style=0|1|2` · `POST /api/oled/sleep?sec=0|5..3600`
 - `GET/POST /api/presets`（最多 8 组）· `GET/POST /api/ha`（HA MQTT）
 - `GET /api/remote` · `POST /api/remote/pair` · `POST /api/remote/unbind[?id=HEX]` · `POST /api/remote/config`

@@ -6,6 +6,7 @@
   let wsTimer = null;
   let toastTimer = null;
   let dragging = [false, false];
+  let dragUnlockAt = [0, 0]; // 滑块松手后短暂忽略在途旧 WS 广播，避免回弹跳格
   let lastKnownIp = "";
   let currentSwap = false;
   let currentSleepSec = 15;
@@ -82,10 +83,11 @@
     document.getElementById("swMaster").checked = allOn;
     document.getElementById("mSub").textContent = allOn ? "全部开启" : "全部关闭";
 
+    const nowMs = Date.now();
     for (let i = 0; i < 2; i++) {
       const L = st.lamp[i];
       const rng = document.getElementById("rng" + i);
-      if (!dragging[i]) {
+      if (!dragging[i] && nowMs >= dragUnlockAt[i]) {
         rng.value = L.pct;
         setRangeFill(rng, L.pct);
         document.getElementById("pct" + i).textContent = L.pct;
@@ -190,8 +192,14 @@
         .then(res => reportCtrlFail(res, "调光"));
     }
 
+    function finishDrag() {
+      dragging[i] = false;
+      dragUnlockAt[i] = Date.now() + 180;
+    }
+
     rng.addEventListener("input", () => {
       dragging[i] = true;
+      dragUnlockAt[i] = 0;
       const val = parseInt(rng.value, 10);
       pct.textContent = val;
       setRangeFill(rng, val);
@@ -208,12 +216,13 @@
       }
     });
     rng.addEventListener("change", () => {
-      dragging[i] = false;
+      finishDrag();
       if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
       const val = parseInt(rng.value, 10);
       if (val !== lastSent) sendNow(val);
     });
-    rng.addEventListener("pointerup", () => { dragging[i] = false; });
+    rng.addEventListener("pointerup", finishDrag);
+    rng.addEventListener("pointercancel", finishDrag);
   }
   setupLamp(0);
   setupLamp(1);
@@ -255,13 +264,11 @@
       btn.dataset.y = String(p.y);
       btn.dataset.w = String(p.w);
       btn.addEventListener("click", async () => {
-        const yIdx = currentSwap ? 1 : 0;
-        const wIdx = currentSwap ? 0 : 1;
-        const r1 = await post("/api/lamp?idx=" + yIdx + "&pct=" + p.y);
-        if (!r1.ok) { reportCtrlFail(r1, "场景预设"); return; }
-        const r2 = await post("/api/lamp?idx=" + wIdx + "&pct=" + p.w);
-        if (r2.ok && r2.data) applyState(r2.data);
-        else reportCtrlFail(r2, "场景预设");
+        const p0 = currentSwap ? p.w : p.y;
+        const p1 = currentSwap ? p.y : p.w;
+        const res = await post("/api/lamp?p0=" + p0 + "&p1=" + p1);
+        if (res.ok && res.data) applyState(res.data);
+        else reportCtrlFail(res, "场景预设");
       });
       presetsBox.appendChild(btn);
     });

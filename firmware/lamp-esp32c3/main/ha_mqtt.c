@@ -227,8 +227,8 @@ static void handle_mqtt_cmd(const char *topic, int topic_len, const char *data, 
             uint16_t mireds = cmd.has_color_temp ? cmd.color_temp : cur_mireds;
             uint8_t ny = 0, nw = 0;
             ha_mireds_to_yw(bri, mireds, &ny, &nw);
-            app_state_set_pct(y_idx, ny);
-            app_state_set_pct(w_idx, nw);
+            if (sw) app_state_set_both_pct(nw, ny);
+            else    app_state_set_both_pct(ny, nw);
         } else if (cmd.has_state && cmd.state_on) {
             app_state_set_all(true);
         }

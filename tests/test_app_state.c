@@ -422,6 +422,68 @@ static void test_remote_id(void)
     CHECK(app_state_set_remote_cfg(&cfg2) == false, "越界手势映射被拒绝");
 }
 
+// 15. 延迟快速落盘（flush_soon）：渐变期间不写盘，到点后立即落盘一次
+static void test_persist_flush_soon(void)
+{
+    reset_all();
+    nvs_stub_reset_counters();
+
+    app_state_set_all(true);
+    app_state_flush_soon(600);
+
+    // 400ms 内不应写盘（让关灯/开灯渐灭动画无卡顿走完）
+    stub_time_advance_us(400 * 1000);
+    app_state_persist_tick();
+    CHECK(nvs_stub_blob_write_count() == 0,
+          "flush_soon(600) 在 400ms 内不阻塞写盘（实际 %d 次）", nvs_stub_blob_write_count());
+
+    // 满 600ms 后立刻落盘（不必等到 5s 合并窗口）
+    stub_time_advance_us(250 * 1000);
+    app_state_persist_tick();
+    CHECK(nvs_stub_blob_write_count() == 1,
+          "flush_soon(600) 到点后自动落盘（实际 %d 次）", nvs_stub_blob_write_count());
+
+    // 后续不再重复写
+    stub_time_advance_us(6 * 1000 * 1000);
+    app_state_persist_tick();
+    CHECK(nvs_stub_blob_write_count() == 1,
+          "flush_soon 落盘后不重复写（实际 %d 次）", nvs_stub_blob_write_count());
+}
+
+static int s_cb_count = 0;
+static void count_cb(void) { s_cb_count++; }
+
+// 16. 双路原子设亮度（单次回调 + 关灯态点同名预设也能点亮 + 全 0 自动关总开关）
+static void test_set_both_pct_atomic(void)
+{
+    reset_all();
+    s_cb_count = 0;
+    app_state_set_change_cb(count_cb);
+
+    CHECK(app_state_set_both_pct(80, 15) == true, "原子设置 (80,15) 返回 true");
+    CHECK(s_cb_count == 1, "双路同时改动仅触发 1 次状态回调（实际 %d 次）", s_cb_count);
+    app_state_t st = snap();
+    CHECK(st.master && st.lamp[0].on && st.lamp[1].on && st.lamp[0].pct == 80 && st.lamp[1].pct == 15,
+          "双路同步更新为 (80,15) 且总开关打开");
+
+    // 关总开关后再点相同数值预设 (80,15)：必须重新点亮总开关与两路
+    app_state_set_all(false);
+    s_cb_count = 0;
+    CHECK(app_state_set_both_pct(80, 15) == true, "关灯态点同数值预设 (80,15) 触发变更");
+    st = snap();
+    CHECK(st.master && st.lamp[0].on && st.lamp[1].on && s_cb_count == 1,
+          "关灯态点同数值预设成功开灯且仅回调 1 次");
+
+    // 原子设 (0, 0) 自动关总开关并保留 prev_pct
+    CHECK(app_state_set_both_pct(0, 0) == true, "原子设 (0,0) 返回 true");
+    st = snap();
+    CHECK(!st.master && !st.lamp[0].on && !st.lamp[1].on &&
+          st.lamp[0].prev_pct == 80 && st.lamp[1].prev_pct == 15,
+          "原子设 (0,0) 关闭总开关且保留原记忆亮度 (80/15)");
+
+    app_state_set_change_cb(NULL);
+}
+
 int main(void)
 {
     printf("=== app_state 状态机回归测试 ===\n\n");
@@ -440,6 +502,8 @@ int main(void)
     test_lamp_swap();
     test_presets();
     test_remote_id();
+    test_persist_flush_soon();
+    test_set_both_pct_atomic();
 
     printf("\n=== 结果: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

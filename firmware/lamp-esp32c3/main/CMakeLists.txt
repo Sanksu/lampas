@@ -4,6 +4,7 @@ idf_component_register(
     SRCS
         "main.c"
         "app_state.c"
+        "dim_ctrl.c"
         "led_pwm.c"
         "ec11.c"
         "oled_fb.c"

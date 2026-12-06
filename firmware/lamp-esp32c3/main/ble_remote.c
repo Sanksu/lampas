@@ -3,6 +3,7 @@
 #include "ble_remote_proto.h"
 #include "app_config.h"
 #include "app_state.h"
+#include "dim_ctrl.h"
 #include "ui_task.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -22,6 +23,7 @@ static ble_remote_rx_t s_rx;
 static SemaphoreHandle_t s_lock = NULL;
 static int s_preset_cursor = 0;
 static int s_last_single_ch = 0; // 记忆上次选中的单路 (0 或 1)，供单/双路切换恢复
+static dim_stepper_t s_rot_stepper;
 
 static int64_t now_ms(void)
 {
@@ -31,32 +33,18 @@ static int64_t now_ms(void)
 static void lock(void)   { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
 static void unlock(void) { if (s_lock) xSemaphoreGive(s_lock); }
 
-// 步进规则与本体 EC11 完全一致：0 <-> 1 <-> 5 <-> 10 ... <-> 100
-static int step_pct(int cur, int delta)
-{
-    int steps = delta > 0 ? delta : -delta;
-    if (steps > 20) steps = 20;   // 单帧上限保护
-    for (int i = 0; i < steps; i++) {
-        if (delta > 0) {
-            if (cur == 0)     cur = 1;
-            else if (cur < 5) cur = 5;
-            else              cur = ((cur / 5) + 1) * 5;
-        } else {
-            if (cur <= 1)     cur = 0;
-            else if (cur <= 5) cur = 1;
-            else              cur = ((cur - 1) / 5) * 5;
-        }
-        if (cur < 0) cur = 0;
-        if (cur > 100) cur = 100;
-    }
-    return cur;
-}
-
 static int clamp_pct(int v)
 {
     if (v < 0) return 0;
     if (v > 100) return 100;
     return v;
+}
+
+static void apply_yw_atomic(int y_pct, int w_pct)
+{
+    bool sw = app_state_get_lamp_swap();
+    if (sw) app_state_set_both_pct(w_pct, y_pct);
+    else    app_state_set_both_pct(y_pct, w_pct);
 }
 
 static void exec_rot_action(uint8_t act, int8_t delta)
@@ -67,13 +55,15 @@ static void exec_rot_action(uint8_t act, int8_t delta)
         app_state_t st;
         app_state_snapshot(&st);
         if (!st.master && delta < 0) break; // 关灯态逆时针调暗不误开灯
+        float rate = dim_stepper_record(&s_rot_stepper, (int)delta, now_ms());
         if (st.selected == LAMP_SEL_BOTH) {
-            for (int i = 0; i < LAMP_COUNT; i++) {
-                app_state_set_pct(i, step_pct(st.lamp[i].pct, (int)delta));
-            }
+            int p0 = 0, p1 = 0;
+            dim_stepper_apply_dual(&s_rot_stepper, st.lamp[0].pct, st.lamp[1].pct,
+                                   (int)delta, rate, &p0, &p1);
+            app_state_set_both_pct(p0, p1);
         } else {
             int idx = st.selected;
-            app_state_set_pct(idx, step_pct(st.lamp[idx].pct, (int)delta));
+            app_state_set_pct(idx, dim_stepper_apply(st.lamp[idx].pct, (int)delta, rate));
         }
         break;
     }
@@ -81,20 +71,25 @@ static void exec_rot_action(uint8_t act, int8_t delta)
         app_state_t st;
         app_state_snapshot(&st);
         if (!st.master && delta < 0) break; // 关灯态逆时针调暗不误开灯
-        for (int i = 0; i < LAMP_COUNT; i++) {
-            app_state_set_pct(i, step_pct(st.lamp[i].pct, (int)delta));
-        }
+        float rate = dim_stepper_record(&s_rot_stepper, (int)delta, now_ms());
+        int p0 = 0, p1 = 0;
+        dim_stepper_apply_dual(&s_rot_stepper, st.lamp[0].pct, st.lamp[1].pct,
+                               (int)delta, rate, &p0, &p1);
+        app_state_set_both_pct(p0, p1);
         break;
     }
     case APP_REM_ROT_WARM_SHIFT: {
         app_state_t st;
         app_state_snapshot(&st);
         if (!st.master) break; // 关灯态倾斜晃动不误开灯调色温
+        float rate = dim_stepper_record(&s_rot_stepper, (int)delta, now_ms());
         bool sw = app_state_get_lamp_swap();
         int y_idx = sw ? 1 : 0;
         int w_idx = sw ? 0 : 1;
-        app_state_set_pct(y_idx, step_pct(st.lamp[y_idx].pct, (int)delta));
-        app_state_set_pct(w_idx, step_pct(st.lamp[w_idx].pct, -(int)delta));
+        int ny = 0, nw = 0;
+        dim_step_warm_shift(st.lamp[y_idx].pct, st.lamp[w_idx].pct,
+                            (int)delta, rate, &ny, &nw);
+        apply_yw_atomic(ny, nw);
         break;
     }
     case APP_REM_ROT_PRESET: {
@@ -103,11 +98,7 @@ static void exec_rot_action(uint8_t act, int8_t delta)
         if (n <= 0) break;
         int step = (delta > 0) ? 1 : -1;
         s_preset_cursor = (s_preset_cursor + step + n) % n;
-        bool sw = app_state_get_lamp_swap();
-        int y_idx = sw ? 1 : 0;
-        int w_idx = sw ? 0 : 1;
-        app_state_set_pct(y_idx, list[s_preset_cursor].y);
-        app_state_set_pct(w_idx, list[s_preset_cursor].w);
+        apply_yw_atomic(list[s_preset_cursor].y, list[s_preset_cursor].w);
         break;
     }
     default:
@@ -145,7 +136,7 @@ static void exec_btn_action(uint8_t act)
     }
     case APP_REM_BTN_TOGGLE: {
         app_state_set_all(!app_state_master_on());
-        app_state_flush_now();
+        app_state_flush_soon(600);
         break;
     }
     default:
@@ -172,11 +163,11 @@ static void execute_cmd(const ble_remote_frame_t *f)
         break;
     case BLE_REMOTE_CMD_POWER_ON:
         app_state_set_all(true);
-        app_state_flush_now();
+        app_state_flush_soon(600);
         break;
     case BLE_REMOTE_CMD_POWER_OFF:
         app_state_set_all(false);
-        app_state_flush_now();
+        app_state_flush_soon(600);
         break;
     case BLE_REMOTE_CMD_PRESET_IDX: {
         int idx = (int)f->arg;
@@ -184,11 +175,7 @@ static void execute_cmd(const ble_remote_frame_t *f)
         int n = app_state_get_presets(list, APP_PRESET_MAX);
         if (idx < 0 || idx >= n) break;
         s_preset_cursor = idx;
-        bool sw = app_state_get_lamp_swap();
-        int y_idx = sw ? 1 : 0;
-        int w_idx = sw ? 0 : 1;
-        app_state_set_pct(y_idx, list[idx].y);
-        app_state_set_pct(w_idx, list[idx].w);
+        apply_yw_atomic(list[idx].y, list[idx].w);
         ESP_LOGI(TAG, "preset[%d] -> %s (Y=%d W=%d)",
                  idx, list[idx].name, list[idx].y, list[idx].w);
         break;
@@ -213,13 +200,13 @@ static void execute_cmd(const ble_remote_frame_t *f)
     case BLE_REMOTE_EVT_FLIP_UP: {
         app_remote_cfg_t cfg;
         app_state_get_remote_cfg(&cfg);
-        if (cfg.flip_power) { app_state_set_all(true); app_state_flush_now(); }
+        if (cfg.flip_power) { app_state_set_all(true); app_state_flush_soon(600); }
         break;
     }
     case BLE_REMOTE_EVT_FLIP_DOWN: {
         app_remote_cfg_t cfg;
         app_state_get_remote_cfg(&cfg);
-        if (cfg.flip_power) { app_state_set_all(false); app_state_flush_now(); }
+        if (cfg.flip_power) { app_state_set_all(false); app_state_flush_soon(600); }
         break;
     }
     case BLE_REMOTE_EVT_FLAT_ROT: {
@@ -261,9 +248,7 @@ static void execute_cmd(const ble_remote_frame_t *f)
         int n = app_state_get_presets(list, APP_PRESET_MAX);
         if (idx < 0 || idx >= n) break;
         s_preset_cursor = idx;
-        bool sw = app_state_get_lamp_swap();
-        app_state_set_pct(sw ? 1 : 0, list[idx].y);
-        app_state_set_pct(sw ? 0 : 1, list[idx].w);
+        apply_yw_atomic(list[idx].y, list[idx].w);
         break;
     }
     default:
@@ -318,8 +303,8 @@ static void start_passive_scan(void)
     struct ble_gap_disc_params params = {0};
     params.passive = 1;            // 被动扫描：不发 SCAN_REQ，最小化对 Wi-Fi 的干扰
     params.filter_duplicates = 0;  // 必须关闭硬件去重，否则同 MAC 的新 seq 帧会被丢弃
-    params.itvl = 128;             // 128 * 0.625ms = 80ms
-    params.window = 56;            // 56  * 0.625ms = 35ms（~44% 占空比，Wi-Fi 友好）
+    params.itvl = 64;              // 64 * 0.625ms = 40ms
+    params.window = 28;            // 28 * 0.625ms = 17.5ms（~44% 占空比不变，最长盲区 45ms → 22.5ms 减半）
 
     int rc = ble_gap_disc(s_own_addr_type, BLE_HS_FOREVER, &params, on_gap_event, NULL);
     if (rc != 0) {
@@ -354,6 +339,7 @@ static void ble_host_task(void *param)
 
 void ble_remote_start(void)
 {
+    dim_stepper_init(&s_rot_stepper);
     s_lock = xSemaphoreCreateMutex();
     uint32_t ids[BLE_REMOTE_MAX_BOUND] = {0};
     int n = app_state_get_remote_ids(ids, BLE_REMOTE_MAX_BOUND);

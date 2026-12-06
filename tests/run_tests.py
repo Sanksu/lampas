@@ -220,6 +220,14 @@ def main() -> int:
         extra_inc=[KNOB_SRC],
     )
 
+    # 10) dim_ctrl
+    run_suite(
+        "test_dim_ctrl",
+        "dim_ctrl",
+        [MAIN / "dim_ctrl.c", TESTS / "test_dim_ctrl.c"],
+        libs=["-lm"],
+    )
+
     print(f"=== 结果: {total_pass} passed, {total_fail} failed ===")
     return 0 if total_fail == 0 else 1
 
