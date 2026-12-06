@@ -2,8 +2,8 @@
 //
 // 动作映射（对接 main/ble_remote_proto.h 物理事件码，网页可自定义动作）：
 //   1. 大正面朝上 / 倒扣背面（稳定 300ms）          -> FLIP_UP / FLIP_DOWN (开灯 / 关灯)
-//   2. 正面平放顺/逆时针旋转（每 18° 发 1 格）      -> FLAT_ROT (±delta，默认调选中路亮度)
-//   3. 捏起倾斜旋转（每 18° 发 1 格）              -> TILT_ROT (±delta，默认调冷暖色温)
+//   2. 正面平放顺/逆时针旋转（起步 16° 破静摩擦，连续每 12° 一格） -> FLAT_ROT (±delta，默认调选中路亮度)
+//   3. 捏起倾斜旋转（起步 16° 破静摩擦，连续每 12° 一格）          -> TILT_ROT (±delta，默认调冷暖色温)
 //   4. 单手掀边一下（正面翘起 ~45°~80° 并在 0.9s 内放平）-> DOUBLE_TAP (默认切换单路 Y <-> W)
 //   5. 4 条窄边立放（稳定 600ms，网页默认关闭）     -> EDGE_STAND (0..3)
 //   6. 倒扣状态快速摇晃 3 下                       -> PAIR (触发配对广播)
@@ -42,9 +42,12 @@ typedef struct {
     int64_t     cand_since_ms;
     float       rot_accum_deg;      // 旋转角度积分器（度）
     bool        rot_mode_warm;      // false=平放, true=倾斜
+    int64_t     rot_active_until;   // 连续旋转活跃窗口截止时间（窗口内 12°/格，超时恢复 16° 起步）
+    int64_t     rot_last_move_ms;   // 最近一次有效旋转采样时刻（停转超 400ms 清零残留积分）
     int64_t     rot_suppress_until; // 面切换/掀边后的旋转抑制截止时间
-    uint8_t     flick_state;        // 0=平放就绪, 1=已掀边等待回平
+    uint8_t     flick_state;        // 0=平放就绪, 1=已掀边等待回平, 2=已取消等落稳复位, 3=已回平待落稳确认
     int64_t     flick_start_ms;     // 掀边开始时刻
+    int64_t     flick_settle_since; // 态 3 回平落稳计时起点
     int64_t     flick_cooldown_until;// 掀边触发后防连发冷却
     float       ax_lpf, ay_lpf, az_lpf; // 三轴加速度低通滤波（滤除桌面敲击瞬态震动）
     int         shake_peaks;        // 倒扣摇晃计数

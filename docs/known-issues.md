@@ -60,6 +60,6 @@
 
 ### 硬件外设与 HTTP 层没有自动化测试
 
-- **是什么**：宿主机测试已覆盖纯逻辑层（`app_state`、`wifi_mgr`、`dns_answer`、`anim`、`oled_ui`、`ble_remote_proto`、`ha_mqtt_proto`、`cube_gesture`、`knob_logic`，共 668 项）；但 HTTP 路由、EC11 硬件中断、SSD1306 I²C 驱动与 LEDC PWM 输出没有自动化测试。
+- **是什么**：宿主机测试已覆盖纯逻辑层（`app_state`、`wifi_mgr`、`dns_answer`、`anim`、`oled_ui`、`ble_remote_proto`、`ha_mqtt_proto`、`cube_gesture`、`knob_logic`、`dim_ctrl`，共 734 项）；但 HTTP 路由、EC11 硬件中断、SSD1306 I²C 驱动与 LEDC PWM 输出没有自动化测试。
 - **影响**：涉及外设驱动或 HTTP 接口改动后仍需上机实测，回归风险高于纯逻辑层。
 - **规避**：改完按 README 和 `docs/usage-logic.md` 的操作路径上机验证；涉及 HTTP 改动时同步核对网页与 `/api/*`。

@@ -12,14 +12,18 @@
 #define FACE_DEBOUNCE_MAIN_MS   300     // 大面翻转防抖时间
 #define FACE_DEBOUNCE_EDGE_MS   600     // 窄边立放防抖时间（需明显立稳半秒以上）
 #define ROT_DEADBAND_DPS        12.0f   // 过滤零偏与微颤，同时支持慢速细腻调光
-#define ROT_STEP_DEG            18.0f   // 每旋转 18° 输出 1 格
+#define ROT_START_DEG           16.0f   // 静止起步首格破静摩擦阈值（防轻触/搭手误触发）
+#define ROT_STEP_DEG            12.0f   // 连续旋转每 12° 输出 1 格（配合主板速度自适应步进与平滑插值）
+#define ROT_ACTIVE_MS           400     // 末格后 400ms 内保持连续旋转态（12°/格），停转后恢复 16° 起步
 #define ROT_SUPPRESS_MS         500     // 翻面/立边后抑制误旋转
-#define FLICK_ENTER_AZ          0.76f   // 单手掀边判定：低通 az < 0.76 (~40° 倾角，敲桌/平转绝不到)
-#define FLICK_RETURN_AZ         0.86f   // 掀边回平判定：低通 az > 0.86 (~30° 以内回稳)
-#define FLICK_CANCEL_AZ        -0.20f   // 掀过头超过 ~101°（进入翻面关灯流程），取消掀边
-#define FLICK_MIN_MS            100     // 最短掀边时长（滤除任何 20~60ms 桌面冲击瞬态）
+#define FLICK_ENTER_AZ          0.82f   // 单手掀边判定：低通 az < 0.82 (~35° 倾角即可进入，敲桌/平转绝不到)
+#define FLICK_RETURN_AZ         0.90f   // 掀边回平判定：低通 az >= 0.90 (~26° 以内回稳，留足 0.08 迟滞带)
+#define FLICK_CANCEL_AZ         0.12f   // 低通 az <= 0.12 (~83° 接近垂直，属翻面意图而非掀边)，取消掀边
+#define FLICK_MIN_MS            60      // 最短掀边时长（支持利落快掀，同时结合低通滤除 20ms 敲桌震动）
 #define FLICK_MAX_MS            900     // 最长掀边时长（超过 0.9s 视为拿在手里而非掀边）
-#define FLICK_COOLDOWN_MS       450     // 掀边触发后冷却，防回弹连发
+#define FLICK_SETTLE_MS         60      // 回平后须平放静止 60ms 才确认触发，彻底杜绝翻面空中加速误判
+#define FLICK_SETTLE_MAX_GYRO   60.0f   // 落稳判定角速度上限（允许硬壳落桌微颤，拦截翻面 150~400dps 旋转）
+#define FLICK_COOLDOWN_MS       400     // 掀边触发后冷却，防回弹连发
 #define SHAKE_DELTA_G           0.65f   // 倒扣摇晃合加速度偏差阈值
 #define SHAKE_REARM_G           0.25f   // 摇晃迟滞复位阈值
 #define SHAKE_WINDOW_MS         1200    // 3 次摇晃脉冲窗口
@@ -75,13 +79,25 @@ bool cube_gesture_update(cube_gesture_t *g, const cube_sample_t *s, cube_action_
     if (dt_ms < 0) dt_ms = 0;
     if (dt_ms > 200) dt_ms = 200;   // 防止休眠唤醒首帧积分跳变
 
-    // 刚从休眠恢复（采样间隔 > 500ms）：重同步低通基线并清零残留旋转积分
+    // 刚从休眠恢复（采样间隔 > 500ms）：重同步低通基线、清零残留旋转积分且首帧不积分休眠空窗
     if (raw_dt_ms > 500) {
         g->ax_lpf = s->ax;
         g->ay_lpf = s->ay;
         g->az_lpf = s->az;
         g->rot_accum_deg = 0.0f;
-        g->flick_state = (s->az >= FLICK_RETURN_AZ) ? 0u : 2u;
+        g->rot_active_until = 0;
+        g->rot_last_move_ms = s->now_ms;
+        if (g->stable_face == CUBE_FACE_TOP && s->az >= FLICK_ENTER_AZ) {
+            g->flick_state = 0u;
+        } else if (g->stable_face == CUBE_FACE_TOP && s->az > FLICK_CANCEL_AZ) {
+            // 休眠中直接掀边唤醒：首帧已倾斜 35°~85°，直接承接态 1（若实为翻面会在态 3 被拦截）
+            g->flick_state = 1u;
+            g->flick_start_ms = s->now_ms - 30;
+        } else {
+            g->flick_state = 2u;
+        }
+        g->flick_settle_since = 0;
+        dt_ms = 0;
     }
 
     float amag = sqrtf(s->ax * s->ax + s->ay * s->ay + s->az * s->az);
@@ -96,36 +112,65 @@ bool cube_gesture_update(cube_gesture_t *g, const cube_sample_t *s, cube_action_
     g->ay_lpf += 0.25f * (s->ay - g->ay_lpf);
     g->az_lpf += 0.25f * (s->az - g->az_lpf);
 
-    // 1) 单手掀边一下三态状态机（0=平放就绪, 1=已掀边等待回平, 2=已取消等彻底放平再复位）
-    //    与平放旋转(<15°)、敲桌面(<5°)、翻面关灯(>101°)、倾斜调色温(有 Z 旋转)完全正交，绝不打架！
+    // 1) 单手掀边一下四态状态机（0=平放就绪, 1=已掀边等待回平, 2=已取消等落稳复位, 3=回平待落稳确认）
+    //    全部基于低通 az_lpf 判断倾角（免疫松手自由落体与硬壳落桌碰撞的单帧负尖峰），
+    //    配合 60ms 静态落稳确认，做到轻掀好触发、翻面开关零误判。
+    bool flat_still = (g->az_lpf >= FLICK_RETURN_AZ
+                       && gmax <= FLICK_SETTLE_MAX_GYRO);
     if (g->stable_face != CUBE_FACE_TOP || s->now_ms < g->rot_suppress_until) {
-        g->flick_state = (g->az_lpf >= FLICK_RETURN_AZ) ? 0u : 2u;
+        g->flick_state = flat_still ? 0u : 2u;
+        g->flick_settle_since = 0;
     } else if (g->flick_state == 0u) {
-        if (s->now_ms >= g->flick_cooldown_until
-            && g->az_lpf < FLICK_ENTER_AZ
-            && g->az_lpf > FLICK_CANCEL_AZ) {
+        if (g->az_lpf <= FLICK_CANCEL_AZ) {
+            g->flick_state = 2u;
+        } else if (s->now_ms >= g->flick_cooldown_until
+                   && g->az_lpf < FLICK_ENTER_AZ) {
             g->flick_state = 1u;
             g->flick_start_ms = s->now_ms;
+            g->flick_settle_since = 0;
         }
     } else if (g->flick_state == 1u) {
         int64_t elapsed = s->now_ms - g->flick_start_ms;
         if (g->az_lpf <= FLICK_CANCEL_AZ || elapsed > FLICK_MAX_MS) {
-            // 翻过头准备倒扣关灯，或长拿超过 0.9s -> 锁死到态 2，必须放平后才能重新就绪
+            // 翻过 ~85° 准备翻面关灯，或长拿超过 0.9s -> 锁死到态 2，必须平放静止后才能重新就绪
             g->flick_state = 2u;
+            g->flick_settle_since = 0;
         } else if (g->az_lpf >= FLICK_RETURN_AZ) {
-            g->flick_state = 0u;
             if (elapsed >= FLICK_MIN_MS) {
+                // 不在空中/高速旋转中立刻触发，进入态 3 等待 60ms 平放落稳确认
+                g->flick_state = 3u;
+                g->flick_settle_since = flat_still ? s->now_ms : 0;
+            } else {
+                g->flick_state = 0u;
+            }
+        }
+    } else if (g->flick_state == 3u) {
+        int64_t elapsed = s->now_ms - g->flick_start_ms;
+        if (g->az_lpf < FLICK_ENTER_AZ || elapsed > (FLICK_MAX_MS + 350)) {
+            // 实际仍在翻面或再次抬起/超时未落稳 -> 取消本次掀边
+            g->flick_state = 2u;
+            g->flick_settle_since = 0;
+        } else if (flat_still) {
+            if (g->flick_settle_since == 0) {
+                g->flick_settle_since = s->now_ms;
+            } else if ((s->now_ms - g->flick_settle_since) >= FLICK_SETTLE_MS) {
+                g->flick_state = 0u;
+                g->flick_settle_since = 0;
                 g->flick_cooldown_until = s->now_ms + FLICK_COOLDOWN_MS;
                 g->rot_suppress_until = s->now_ms + 300;
                 g->rot_accum_deg = 0.0f;
+                g->rot_active_until = 0;
                 out->cmd = BLE_REMOTE_EVT_DOUBLE_TAP;
                 out->arg = 0;
                 return true;
             }
+        } else {
+            // 刚落桌短暂微弹时重置静止计时，待彻底落稳 60ms 后再触发
+            g->flick_settle_since = 0;
         }
     } else {
-        // 态 2：必须回到平放区才解除锁定，杜绝倾斜调色温/久拿后放下瞬间二次误入掀边
-        if (g->az_lpf >= FLICK_RETURN_AZ) {
+        // 态 2：必须回到正面平放且静止才解除锁定，杜绝翻面/倾斜调色温途中二次误入掀边
+        if (flat_still) {
             g->flick_state = 0u;
         }
     }
@@ -169,7 +214,9 @@ bool cube_gesture_update(cube_gesture_t *g, const cube_sample_t *s, cube_action_
         if ((s->now_ms - g->cand_since_ms) >= need_ms) {
             g->stable_face = cur_face;
             g->flick_state = 0;
+            g->flick_settle_since = 0;
             g->rot_accum_deg = 0.0f;
+            g->rot_active_until = 0;
             g->rot_suppress_until = s->now_ms + ROT_SUPPRESS_MS;
 
             if (cur_face == CUBE_FACE_TOP) {
@@ -205,6 +252,7 @@ bool cube_gesture_update(cube_gesture_t *g, const cube_sample_t *s, cube_action_
     if (want_warm != g->rot_mode_warm) {
         g->rot_mode_warm = want_warm;
         g->rot_accum_deg = 0.0f;
+        g->rot_active_until = 0;
         return false; // 模式切换首帧仅重置基准，避免把静止/过渡期 dt 计入新模式
     }
 
@@ -213,6 +261,11 @@ bool cube_gesture_update(cube_gesture_t *g, const cube_sample_t *s, cube_action_
     if (fabsf(s->gz) >= ROT_DEADBAND_DPS
         && fabsf(s->gz) > fabsf(s->gx) * axis_ratio
         && fabsf(s->gz) > fabsf(s->gy) * axis_ratio) {
+        // 停转超 400ms 后残留的零星角度清零，避免陈旧残角叠加造成轻触误触发
+        if ((s->now_ms - g->rot_last_move_ms) > ROT_ACTIVE_MS) {
+            g->rot_accum_deg = 0.0f;
+        }
+        g->rot_last_move_ms = s->now_ms;
         // 桌面视角顺时针旋转对应 -gz（右手定则 +Z 朝上），故取 -gz 使顺时针为正
         float delta_deg = (-s->gz) * ((float)dt_ms * 0.001f);
         // 反向旋转时立即清零残留积分，消除反向滞后手感
@@ -222,16 +275,21 @@ bool cube_gesture_update(cube_gesture_t *g, const cube_sample_t *s, cube_action_
         }
         g->rot_accum_deg += delta_deg;
 
-        int steps = (int)(g->rot_accum_deg / ROT_STEP_DEG);
-        if (steps != 0) {
-            if (steps > 10) steps = 10;
-            if (steps < -10) steps = -10;
-            g->rot_accum_deg -= (float)steps * ROT_STEP_DEG;
+        // 静止起步需跨过 ROT_START_DEG (16°) 破静摩擦，进入连续旋转窗后按 ROT_STEP_DEG (12°) 输出
+        bool active = (s->now_ms < g->rot_active_until);
+        float first_thresh = active ? ROT_STEP_DEG : ROT_START_DEG;
+        float mag = fabsf(g->rot_accum_deg);
+        if (mag >= first_thresh) {
+            float sign = (g->rot_accum_deg > 0.0f) ? 1.0f : -1.0f;
+            int total = 1 + (int)((mag - first_thresh) / ROT_STEP_DEG);
+            if (total > 10) total = 10;
+            g->rot_accum_deg -= sign * (first_thresh + (float)(total - 1) * ROT_STEP_DEG);
+            g->rot_active_until = s->now_ms + ROT_ACTIVE_MS;
             if (want_warm) {
                 g->flick_state = 2u; // 已进入倾斜调色温旋转 -> 锁到态 2 等放平解锁，绝不误切路
             }
             out->cmd = want_warm ? BLE_REMOTE_EVT_TILT_ROT : BLE_REMOTE_EVT_FLAT_ROT;
-            out->arg = (int8_t)steps;
+            out->arg = (int8_t)((sign > 0.0f) ? total : -total);
             return true;
         }
     }

@@ -91,25 +91,55 @@ static void test_rotate_bright_and_warm(void)
     cube_sample_t s0 = { 0, 0, 1.0f, 0, 0, 0, false, 0 };
     cube_gesture_update(&g, &s0, &act);
 
-    // 桌面平放顺时针旋转（-gz = +100 dps，持续 220ms -> 累计 +22° -> FLAT_ROT +1）
+    // 桌面平放顺时针旋转：静止起步 14° 不触发（16° 破静摩擦），到 18° 触发 +1，随后再转 12° 触发第 2 格
     int bright_steps = 0;
-    for (int i = 1; i <= 11; i++) {
+    for (int i = 1; i <= 7; i++) { // 140ms * 100dps = 14° < 16°
         cube_sample_t s = { 0, 0, 1.0f, 0, 0, -100.0f, false, i * 20 };
         if (cube_gesture_update(&g, &s, &act) && act.cmd == BLE_REMOTE_EVT_FLAT_ROT) {
             bright_steps += act.arg;
         }
     }
-    CHECK(bright_steps == 1, "平放顺时针转 ~22° 触发 FLAT_ROT +1（实际 %d）", bright_steps);
+    CHECK(bright_steps == 0, "静止起步轻歪 14° 未达 16° 破静摩擦阈值（实际 %d）", bright_steps);
 
-    // 倾斜捏起逆时针旋转（+gz = +100 dps，az=0.3g -> TILT_ROT -1）
+    for (int i = 8; i <= 9; i++) { // 累计 18° >= 16° -> +1（余 2°）
+        cube_sample_t s = { 0, 0, 1.0f, 0, 0, -100.0f, false, i * 20 };
+        if (cube_gesture_update(&g, &s, &act) && act.cmd == BLE_REMOTE_EVT_FLAT_ROT) {
+            bright_steps += act.arg;
+        }
+    }
+    CHECK(bright_steps == 1, "跨过 16° 起步阈值触发 FLAT_ROT +1（实际 %d）", bright_steps);
+
+    for (int i = 10; i <= 15; i++) { // 再转 12°（余 2°+12°=14° >= 12°）-> 第 2 格
+        cube_sample_t s = { 0, 0, 1.0f, 0, 0, -100.0f, false, i * 20 };
+        if (cube_gesture_update(&g, &s, &act) && act.cmd == BLE_REMOTE_EVT_FLAT_ROT) {
+            bright_steps += act.arg;
+        }
+    }
+    CHECK(bright_steps == 2, "进入连续旋转态后仅需 12° 触发第 2 格（实际 %d）", bright_steps);
+
+    // 静止停顿 500ms（期间持续 0 dps 采样）后恢复 16° 起步阈值且清零旧残角（14° 不误触发）
+    for (int t_idle = 350; t_idle <= 900; t_idle += 50) {
+        cube_sample_t calm = { 0, 0, 1.0f, 0, 0, 0.0f, false, t_idle };
+        cube_gesture_update(&g, &calm, &act);
+    }
+    int after_pause = 0;
+    for (int i = 1; i <= 7; i++) { // 14° < 16°
+        cube_sample_t s = { 0, 0, 1.0f, 0, 0, -100.0f, false, 900 + i * 20 };
+        if (cube_gesture_update(&g, &s, &act) && act.cmd == BLE_REMOTE_EVT_FLAT_ROT) {
+            after_pause += act.arg;
+        }
+    }
+    CHECK(after_pause == 0, "停转超 400ms 后清零残角并恢复 16° 起步防误触（14° 触发 %d）", after_pause);
+
+    // 倾斜捏起逆时针旋转（+gz = +100 dps，az=0.3g -> 首帧切模式，随后 180ms -> 累计 18° >= 16° -> TILT_ROT -1）
     int warm_steps = 0;
-    for (int i = 1; i <= 12; i++) {
-        cube_sample_t s = { 0.6f, 0.6f, 0.3f, 0, 0, 100.0f, false, 500 + i * 20 };
+    for (int i = 1; i <= 10; i++) {
+        cube_sample_t s = { 0.6f, 0.6f, 0.3f, 0, 0, 100.0f, false, 1500 + i * 20 };
         if (cube_gesture_update(&g, &s, &act) && act.cmd == BLE_REMOTE_EVT_TILT_ROT) {
             warm_steps += act.arg;
         }
     }
-    CHECK(warm_steps == -1, "倾斜逆时针转 ~22° 触发 TILT_ROT -1（实际 %d）", warm_steps);
+    CHECK(warm_steps == -1, "倾斜逆时针转 ~18° 触发 TILT_ROT -1（实际 %d）", warm_steps);
 }
 
 static void test_edge_flick_and_shake_pair(void)
@@ -130,12 +160,13 @@ static void test_edge_flick_and_shake_pair(void)
     }
     CHECK(!flick_fired, "掀边抬起期间不提前触发，等放平回正才触发");
     for (int i = 1; i <= 15; i++) {
-        cube_sample_t back = { 0, 0, 1.0f, 0, -60.0f, 0, false, 360 + i * 10 };
+        // 前 60ms 落桌回正（gy=-60），随后 90ms 在桌面平放落稳（gy=0）
+        cube_sample_t back = { 0, 0, 1.0f, 0, (i <= 6) ? -60.0f : 0.0f, 0, false, 360 + i * 10 };
         if (cube_gesture_update(&g, &back, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) {
             flick_fired = true;
         }
     }
-    CHECK(flick_fired, "单手掀边一下并在 0.9s 内放平可靠触发 DOUBLE_TAP");
+    CHECK(flick_fired, "单手掀边一下并在 0.9s 内放平落稳可靠触发 DOUBLE_TAP");
 
     // 2) 猛敲旁边桌面 20ms 瞬态震动（az 短暂跌到 0.30g 后恢复）被低通与最短时长滤除，绝不误触发掀边
     cube_gesture_t g_desk;
@@ -227,17 +258,131 @@ static void test_edge_flick_and_shake_pair(void)
     CHECK(!cube_gesture_update(&g_wake, &w1, &act) && g_wake.flick_state == 0,
           "休眠唤醒首帧姿态跳变不误触发掀边");
 
-    // 反向旋转立即清零残留积分，无反向滞后
+    // 反向旋转立即清零残留积分：静止未触发态需 16°，连续旋转态反向仅需 12°
     cube_gesture_t g_rev;
     cube_gesture_init(&g_rev);
     cube_sample_t r0 = { 0, 0, 1.0f, 0, 0, 0, false, 0 };
     cube_gesture_update(&g_rev, &r0, &act);
-    cube_sample_t r1 = { 0, 0, 1.0f, 0, 0, -150.0f, false, 100 };
-    CHECK(!cube_gesture_update(&g_rev, &r1, &act), "顺时针 15° 未达 18° 步进阈值");
-    cube_sample_t r2 = { 0, 0, 1.0f, 0, 0, 200.0f, false, 200 };
-    bool rev_fired = cube_gesture_update(&g_rev, &r2, &act);
+    cube_sample_t r1 = { 0, 0, 1.0f, 0, 0, -180.0f, false, 100 }; // 18° >= 16° -> 激活连续旋转态
+    CHECK(cube_gesture_update(&g_rev, &r1, &act) && act.arg == 1, "顺时针 18° 破静摩擦进入连续态");
+    cube_sample_t r2 = { 0, 0, 1.0f, 0, 0, -90.0f, false, 150 };  // 再残留 +4.5°（总 6.5° < 12°）
+    CHECK(!cube_gesture_update(&g_rev, &r2, &act), "正向残留未满 12° 不触发");
+    cube_sample_t r3 = { 0, 0, 1.0f, 0, 0, 140.0f, false, 250 };  // 立即反向 14° >= 12°
+    bool rev_fired = cube_gesture_update(&g_rev, &r3, &act);
     CHECK(rev_fired && act.cmd == BLE_REMOTE_EVT_FLAT_ROT && act.arg == -1,
-          "反向旋转立即清零残留积分，20° 直接触发 -1 格");
+          "连续旋转态反向立即清零残留积分，14° 直接触发 -1 格");
+
+    // 6) 翻面关灯途中（拿起加速导致 az 短暂回弹 >= 0.86，但角速度很大且未真正落稳）绝不误触发 Y/W 切路
+    cube_gesture_t g_flip;
+    cube_gesture_init(&g_flip);
+    cube_sample_t f0 = { 0, 0, 1.0f, 0, 0, 0, false, 0 };
+    cube_gesture_update(&g_flip, &f0, &act);
+    bool flip_bad_tap = false, flip_got_off = false;
+    // 抬起翻动前段（120ms，az≈0.55，gy=180dps）
+    for (int i = 1; i <= 12; i++) {
+        cube_sample_t s = { 0.83f, 0, 0.55f, 0, 180.0f, 0, false, i * 10 };
+        if (cube_gesture_update(&g_flip, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) {
+            flip_bad_tap = true;
+        }
+    }
+    // 空中甩腕瞬态线性加速度将 az 顶高到 0.96g（持续 50ms，仍高速旋转 gy=260dps）
+    for (int i = 1; i <= 5; i++) {
+        cube_sample_t s = { 0.30f, 0, 0.96f, 0, 260.0f, 0, false, 120 + i * 10 };
+        if (cube_gesture_update(&g_flip, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) {
+            flip_bad_tap = true;
+        }
+    }
+    // 随即翻过 90° 并倒扣落桌稳定 320ms
+    for (int i = 1; i <= 35; i++) {
+        cube_sample_t s = { 0, 0, -1.0f, 0, (i <= 3) ? 180.0f : 0.0f, 0, false, 170 + i * 10 };
+        if (cube_gesture_update(&g_flip, &s, &act)) {
+            if (act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) flip_bad_tap = true;
+            if (act.cmd == BLE_REMOTE_EVT_FLIP_DOWN)  flip_got_off = true;
+        }
+    }
+    CHECK(!flip_bad_tap && flip_got_off,
+          "翻面关灯空中加速波动不误触发 Y/W 切路，且正常触发 FLIP_DOWN");
+
+    // 7) 翻面过 85°（接近垂直，s->az 跌至 0.05）即使放弃翻面放回正面也不误判为掀边切路
+    cube_gesture_t g_abort;
+    cube_gesture_init(&g_abort);
+    cube_sample_t a0 = { 0, 0, 1.0f, 0, 0, 0, false, 0 };
+    cube_gesture_update(&g_abort, &a0, &act);
+    bool abort_bad_tap = false;
+    for (int i = 1; i <= 10; i++) {
+        cube_sample_t s = { 0.85f, 0, 0.50f, 0, 120.0f, 0, false, i * 10 };
+        if (cube_gesture_update(&g_abort, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) {
+            abort_bad_tap = true;
+        }
+    }
+    for (int i = 1; i <= 8; i++) { // 翻到接近垂直 87°（az=0.05，原 -0.20 阈值不会取消）
+        cube_sample_t s = { 0.99f, 0, 0.05f, 0, 120.0f, 0, false, 100 + i * 10 };
+        if (cube_gesture_update(&g_abort, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) {
+            abort_bad_tap = true;
+        }
+    }
+    for (int i = 1; i <= 20; i++) { // 放回正面静止
+        cube_sample_t s = { 0, 0, 1.0f, 0, 0, 0, false, 180 + i * 10 };
+        if (cube_gesture_update(&g_abort, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) {
+            abort_bad_tap = true;
+        }
+    }
+    CHECK(!abort_bad_tap, "翻过 85° 接近垂直后放回正面不误触发掀边切路");
+
+    // 8) 轻快单手掀边（仅翘 ~40° az=0.75，松手自由落体 20ms 原始 s->az 短暂 -0.1g）仍可靠触发 DOUBLE_TAP
+    cube_gesture_t g_quick;
+    cube_gesture_init(&g_quick);
+    cube_sample_t q0 = { 0, 0, 1.0f, 0, 0, 0, false, 0 };
+    cube_gesture_update(&g_quick, &q0, &act);
+    bool quick_fired = false;
+    for (int i = 1; i <= 9; i++) { // 90ms 轻掀至 ~40°
+        cube_sample_t s = { 0.66f, 0, 0.75f, 0, 70.0f, 0, false, 100 + i * 10 };
+        if (cube_gesture_update(&g_quick, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) quick_fired = true;
+    }
+    for (int i = 1; i <= 2; i++) { // 松手自由落体 20ms，原始 az 短暂跌到 -0.1g
+        cube_sample_t s = { 0.30f, 0, -0.10f, 0, -120.0f, 0, false, 190 + i * 10 };
+        if (cube_gesture_update(&g_quick, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) quick_fired = true;
+    }
+    for (int i = 1; i <= 15; i++) { // 贴桌回平并落稳 60ms+
+        cube_sample_t s = { 0, 0, 1.0f, 0, (i <= 2) ? -40.0f : 0.0f, 0, false, 210 + i * 10 };
+        if (cube_gesture_update(&g_quick, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) quick_fired = true;
+    }
+    CHECK(quick_fired, "轻快掀边 ~40° + 松手自由落体单帧负尖峰仍可靠触发 DOUBLE_TAP");
+
+    // 9) 休眠 15s 后直接单手掀边（唤醒首帧已翘起 az=0.72）：第一下即刻可靠触发
+    cube_gesture_t g_slp_flick;
+    cube_gesture_init(&g_slp_flick);
+    cube_sample_t sf0 = { 0, 0, 1.0f, 0, 0, 0, false, 0 };
+    cube_gesture_update(&g_slp_flick, &sf0, &act);
+    bool slp_flick_fired = false;
+    for (int i = 0; i < 8; i++) { // 休眠 20s 唤醒，首帧已在 az=0.72
+        cube_sample_t s = { 0.69f, 0, 0.72f, 0, 60.0f, 0, false, 20000 + i * 10 };
+        if (cube_gesture_update(&g_slp_flick, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) slp_flick_fired = true;
+    }
+    for (int i = 1; i <= 15; i++) { // 落桌回平静止
+        cube_sample_t s = { 0, 0, 1.0f, 0, 0.0f, 0, false, 20080 + i * 10 };
+        if (cube_gesture_update(&g_slp_flick, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) slp_flick_fired = true;
+    }
+    CHECK(slp_flick_fired, "休眠 20s 后直接单手掀边首下即可可靠触发 DOUBLE_TAP");
+
+    // 10) 休眠 20s 后直接翻面关灯（首帧 az=0.72 随后翻到 -1.0）：绝不误触发 DOUBLE_TAP，正常触发 FLIP_DOWN
+    cube_gesture_t g_slp_flip;
+    cube_gesture_init(&g_slp_flip);
+    cube_sample_t sfl0 = { 0, 0, 1.0f, 0, 0, 0, false, 0 };
+    cube_gesture_update(&g_slp_flip, &sfl0, &act);
+    bool slp_flip_bad = false, slp_flip_off = false;
+    for (int i = 0; i < 6; i++) {
+        cube_sample_t s = { 0.70f, 0, 0.70f - 0.15f * (float)i, 0, 200.0f, 0, false, 20000 + i * 10 };
+        if (cube_gesture_update(&g_slp_flip, &s, &act) && act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) slp_flip_bad = true;
+    }
+    for (int i = 1; i <= 35; i++) {
+        cube_sample_t s = { 0, 0, -1.0f, 0, (i <= 2) ? 150.0f : 0.0f, 0, false, 20060 + i * 10 };
+        if (cube_gesture_update(&g_slp_flip, &s, &act)) {
+            if (act.cmd == BLE_REMOTE_EVT_DOUBLE_TAP) slp_flip_bad = true;
+            if (act.cmd == BLE_REMOTE_EVT_FLIP_DOWN)  slp_flip_off = true;
+        }
+    }
+    CHECK(!slp_flip_bad && slp_flip_off, "休眠 20s 后直接翻面关灯不误触发切路且正常 FLIP_DOWN");
 }
 
 int main(void)
