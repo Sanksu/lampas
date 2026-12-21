@@ -871,6 +871,122 @@
     }
   });
 
+  // —— 固件更新（本地流式 OTA） ——
+  const otaBadge = document.getElementById("otaBadge");
+  const otaInfo = document.getElementById("otaInfo");
+  const otaProgWrap = document.getElementById("otaProgWrap");
+  const otaFill = document.getElementById("otaFill");
+  const otaProgText = document.getElementById("otaProgText");
+  const otaUploadBtn = document.getElementById("otaUploadBtn");
+  const otaFileInput = document.getElementById("otaFileInput");
+  const otaMsg = document.getElementById("otaMsg");
+  let otaMaxSize = 0;
+  let otaNextPart = "";
+  let otaBusy = false;
+
+  function loadOtaInfo() {
+    return fetch("/api/ota").then(r => r.ok ? r.json() : null).then(j => {
+      if (!j) return null;
+      otaMaxSize = j.maxSize || 0;
+      otaNextPart = j.next || "";
+      otaBadge.textContent = j.version || j.partition || "—";
+      const kb = otaMaxSize ? Math.floor(otaMaxSize / 1024) + " KB" : "不可用";
+      otaInfo.textContent =
+        "版本：" + (j.version || "—") +
+        " · 分区：" + (j.partition || "—") + (j.next ? (" → " + j.next) : "") +
+        " · 编译：" + [j.date, j.time].filter(Boolean).join(" ") +
+        " · 上限：" + kb;
+      return j;
+    }).catch(() => null);
+  }
+
+  function waitRebootAndReload() {
+    const start = Date.now();
+    const timer = setInterval(async () => {
+      if (Date.now() - start > 35000) {
+        clearInterval(timer);
+        otaBusy = false;
+        otaUploadBtn.disabled = false;
+        otaMsg.textContent = "等待重启超时，请手动刷新页面确认新版本";
+        return;
+      }
+      try {
+        const r = await fetch("/api/ota", { cache: "no-store" });
+        if (r.ok) {
+          clearInterval(timer);
+          otaMsg.textContent = "新固件已上线，正在刷新页面…";
+          showToast("固件升级成功");
+          setTimeout(() => location.reload(), 600);
+        }
+      } catch (e) {}
+    }, 1500);
+  }
+
+  if (otaUploadBtn && otaFileInput) {
+    loadOtaInfo();
+    otaUploadBtn.addEventListener("click", () => {
+      if (!otaBusy) otaFileInput.click();
+    });
+    otaFileInput.addEventListener("change", () => {
+      const file = otaFileInput.files && otaFileInput.files[0];
+      otaFileInput.value = "";
+      if (!file || otaBusy) return;
+      if (!file.name.toLowerCase().endsWith(".bin")) {
+        otaMsg.textContent = "请选择编译生成的 .bin 固件文件";
+        return;
+      }
+      if (otaMaxSize > 0 && file.size > otaMaxSize) {
+        otaMsg.textContent = "固件体积超出单槽上限（" + Math.ceil(file.size / 1024) + " KB > " + Math.floor(otaMaxSize / 1024) + " KB）";
+        return;
+      }
+      const sizeKb = (file.size / 1024).toFixed(1);
+      const targetTip = otaNextPart ? ("到分区 " + otaNextPart) : "";
+      if (!confirm("确定刷写固件 " + file.name + "（" + sizeKb + " KB）" + targetTip + "？\n升级期间请勿断电，完成后设备会自动重启。")) {
+        return;
+      }
+
+      otaBusy = true;
+      otaUploadBtn.disabled = true;
+      otaProgWrap.hidden = false;
+      otaFill.style.width = "0%";
+      otaProgText.textContent = "0%";
+      otaMsg.textContent = "正在上传并写入固件，请勿断电…";
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/ota");
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.upload.onprogress = (ev) => {
+        if (!ev.lengthComputable || ev.total <= 0) return;
+        const pct = Math.min(99, Math.floor((ev.loaded * 100) / ev.total));
+        otaFill.style.width = pct + "%";
+        otaProgText.textContent = pct + "%";
+      };
+      xhr.onload = () => {
+        let j = null;
+        try { j = JSON.parse(xhr.responseText); } catch (e) {}
+        if (xhr.status >= 200 && xhr.status < 300 && j && j.ok) {
+          otaFill.style.width = "100%";
+          otaProgText.textContent = "100%";
+          otaMsg.textContent = "固件写入并校验通过，设备正在重启…";
+          setTimeout(waitRebootAndReload, 1500);
+        } else {
+          otaBusy = false;
+          otaUploadBtn.disabled = false;
+          const reason = (j && j.error) ? j.error : ("HTTP " + xhr.status);
+          otaMsg.textContent = "升级失败：" + reason;
+          showToast("升级失败：" + reason);
+        }
+      };
+      xhr.onerror = () => {
+        otaBusy = false;
+        otaUploadBtn.disabled = false;
+        otaMsg.textContent = "升级失败：网络连接中断";
+        showToast("升级失败：网络中断");
+      };
+      xhr.send(file);
+    });
+  }
+
   // 初始化状态与 WS
   fetch("/api/state").then(r => r.ok ? r.json() : null)
     .then(st => { if (st) applyState(st); }).catch(() => {});

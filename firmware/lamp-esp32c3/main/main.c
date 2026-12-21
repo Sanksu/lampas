@@ -9,6 +9,7 @@
 #include "ui_task.h"
 #include "ble_remote.h"
 #include "ha_mqtt.h"
+#include "ota_mgr.h"
 
 #include "nvs_flash.h"
 #include "esp_log.h"
@@ -81,10 +82,18 @@ void app_main(void)
     // UI 子任务（OLED + EC11），失败不影响上述核心
     ui_start();
 
+    // 核心子系统全部就绪：若为 OTA 新固件首次启动，确认镜像有效并取消自动回滚
+    ota_mgr_confirm_valid();
+
     ESP_LOGI(TAG, "AP SSID: %s", wifi_mgr_ap_ssid());
 
     // 主循环：合并持久化 + 执行待处理的 WS 广播（发送集中在主任务，避免跨任务帧交错）
     while (1) {
+        if (ota_mgr_is_active()) {
+            // OTA 写入 Flash 期间暂缓 NVS 刷写与呼吸动画，避免争抢 Flash 与总线
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
         app_state_persist_tick();
         http_ws_service();
         ha_mqtt_service();

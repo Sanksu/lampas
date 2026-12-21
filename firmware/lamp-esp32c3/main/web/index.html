@@ -259,6 +259,20 @@
         </div>
       </details>
 
+      <details class="subSec">
+        <summary><span>固件更新（OTA）</span><em class="sumBadge" id="otaBadge">—</em></summary>
+        <div class="subBody">
+          <div class="hint" id="otaInfo">正在读取当前固件信息…</div>
+          <div class="otaProg" id="otaProgWrap" hidden>
+            <div class="otaBar"><div class="otaFill" id="otaFill"></div></div>
+            <span class="otaPct" id="otaProgText">0%</span>
+          </div>
+          <button class="btn" id="otaUploadBtn">选择固件 (.bin) 并升级</button>
+          <input type="file" id="otaFileInput" accept=".bin,application/octet-stream" hidden>
+          <div class="hint" id="otaMsg">升级写入非活动分区并支持异常自动回滚，过程中请勿断电</div>
+        </div>
+      </details>
+
     </div>
   </details>
 </main>

@@ -36,6 +36,8 @@ typedef struct {
     bool    master;           // 总开关
     bool    lamp_swap;        // 通道 Y/W 标签互换（false: 0=Y 1=W；true: 0=W 1=Y）
     bool    idle_dim;         // 空闲 25~30s 息屏前预变暗预告
+    bool    ota_active;       // OTA 固件升级进行中（全屏进度页，防误拔电）
+    uint8_t ota_pct;          // OTA 进度 0..100
     uint8_t boot_style;       // 开屏动画风格（oled_boot_style_t）
     int     selected;         // 当前选中路 0..LAMP_COUNT-1
     struct {

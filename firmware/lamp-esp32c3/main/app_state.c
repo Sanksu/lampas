@@ -720,13 +720,13 @@ bool app_state_set_remote_id(uint32_t dev_id)
 #define NVS_KEY_REMOTE_CFG "rem_cfg"
 
 static const app_remote_cfg_t REMOTE_CFG_DEFAULT = {
-    .flip_power  = 1,
-    .flat_rot    = APP_REM_ROT_SELECTED,
-    .tilt_rot    = APP_REM_ROT_WARM_SHIFT,
-    .double_tap  = APP_REM_BTN_SWITCH_CH,
-    .btn_click   = APP_REM_BTN_TOGGLE_BOTH,
-    .edge_preset = 0,
-    .triple_tap  = APP_REM_BTN_NEXT_PRESET,
+    .flip_power   = 1,
+    .flat_rot     = APP_REM_ROT_SELECTED,
+    .tilt_rot     = APP_REM_ROT_WARM_SHIFT,
+    .edge_flick   = APP_REM_BTN_SWITCH_CH,
+    .btn_click    = APP_REM_BTN_TOGGLE_BOTH,
+    .edge_preset  = 0,
+    .btn_dblclick = APP_REM_BTN_NEXT_PRESET,
 };
 
 static bool remote_cfg_valid(const app_remote_cfg_t *c)
@@ -734,8 +734,8 @@ static bool remote_cfg_valid(const app_remote_cfg_t *c)
     if (!c) return false;
     if (c->flip_power > 1 || c->edge_preset > 1) return false;
     if (c->flat_rot >= APP_REM_ROT_COUNT || c->tilt_rot >= APP_REM_ROT_COUNT) return false;
-    if (c->double_tap >= APP_REM_BTN_COUNT || c->btn_click >= APP_REM_BTN_COUNT) return false;
-    if (c->triple_tap >= APP_REM_BTN_COUNT) return false;
+    if (c->edge_flick >= APP_REM_BTN_COUNT || c->btn_click >= APP_REM_BTN_COUNT) return false;
+    if (c->btn_dblclick >= APP_REM_BTN_COUNT) return false;
     return true;
 }
 
@@ -748,7 +748,7 @@ void app_state_get_remote_cfg(app_remote_cfg_t *out)
         app_remote_cfg_t tmp = REMOTE_CFG_DEFAULT;
         size_t len = sizeof(tmp);
         esp_err_t e = nvs_get_blob(h, NVS_KEY_REMOTE_CFG, &tmp, &len);
-        // 兼容旧版 6 字节结构（缺 triple_tap 时保留默认值）
+        // 兼容旧版 6 字节结构（缺 btn_dblclick 时保留默认值）
         if (e == ESP_OK && (len == sizeof(tmp) || len == 6u) && remote_cfg_valid(&tmp)) {
             *out = tmp;
         }
@@ -767,9 +767,9 @@ bool app_state_set_remote_cfg(const app_remote_cfg_t *cfg)
     bool ok = (nvs_set_blob(h, NVS_KEY_REMOTE_CFG, cfg, sizeof(*cfg)) == ESP_OK);
     ok &= (nvs_commit(h) == ESP_OK);
     nvs_close(h);
-    if (ok) ESP_LOGI(TAG, "remote_cfg saved (flat=%u tilt=%u tap=%u btn=%u flip=%u edge=%u)",
-                     cfg->flat_rot, cfg->tilt_rot, cfg->double_tap,
-                     cfg->btn_click, cfg->flip_power, cfg->edge_preset);
+    if (ok) ESP_LOGI(TAG, "remote_cfg saved (flat=%u tilt=%u flick=%u btn=%u dbl=%u flip=%u edge=%u)",
+                     cfg->flat_rot, cfg->tilt_rot, cfg->edge_flick,
+                     cfg->btn_click, cfg->btn_dblclick, cfg->flip_power, cfg->edge_preset);
     else    ESP_LOGW(TAG, "remote_cfg save failed");
     return ok;
 }

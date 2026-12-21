@@ -37,7 +37,7 @@ Lampas 台灯主板固件独立工程，负责两路 20 kHz PWM 调光（LGS6304
    ```
 3. **前端资源更新**：修改 `main/web/` 下的 `index.html` / `app.js` / `style.css` 后，在仓库根目录执行 `python3 tools/gzip_web.py` 重新生成 `.gz`，再 `idf.py build`。
 
-编译产物：`build/esp32c3.bin`（`factory` 分区 3 MB，空间充裕）。
+编译产物：`build/esp32c3.bin`（双槽 OTA 分区 `ota_0`/`ota_1` 各 1.94 MB，支持回滚；首次从旧单分区迁移需先用串口线刷一次新分区表与固件，之后可通过网页或 `POST /api/ota` 无线更新）。
 
 ---
 
@@ -50,5 +50,6 @@ Lampas 台灯主板固件独立工程，负责两路 20 kHz PWM 调光（LGS6304
 - `GET /api/remote` · `POST /api/remote/pair` · `POST /api/remote/unbind[?id=HEX]` · `POST /api/remote/config`
 - `GET /api/config/export` · `POST /api/config/import`（完整 JSON 备份与恢复）
 - `GET/POST /api/net` · `POST /api/net/clear` · `GET /api/scan` · `GET/POST /api/boot` · `GET/POST /api/name`
+- `GET /api/ota`（固件版本/分区信息）· `POST /api/ota`（流式二进制 `.bin` OTA 升级，`curl -X POST --data-binary @build/esp32c3.bin http://<IP>/api/ota`）
 
 详细状态模型与边界行为见 [`docs/usage-logic.md`](../../docs/usage-logic.md) 与 [`docs/wireless-remote.md`](../../docs/wireless-remote.md)。

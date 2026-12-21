@@ -171,7 +171,8 @@ static float lamp_target_pct(const oled_ui_model_t *m, int i)
 
 static float target_base_contrast(const oled_ui_model_t *m)
 {
-    // 空闲 25~30s 预变暗预告；否则开灯/配网保持正常亮度，关灯态柔暗屏
+    // OTA 升级期间保持高亮清晰显示进度；空闲预变暗；否则开灯/配网高亮，关灯柔暗
+    if (m->ota_active) return (float)OLED_UI_CONTRAST_ON;
     if (m->idle_dim) return (float)OLED_UI_CONTRAST_DIM;
     return (m->master || m->config_page) ? (float)OLED_UI_CONTRAST_ON
                                          : (float)OLED_UI_CONTRAST_OFF;
@@ -477,6 +478,8 @@ void oled_ui_tick(oled_ui_t *ui, const oled_ui_model_t *m, float dt_sec)
 bool oled_ui_is_animating(const oled_ui_t *ui, const oled_ui_model_t *m)
 {
     if (ui->phase == OLED_UI_PHASE_ASLEEP) return false;
+    // OTA 升级期间降为低频刷新（100ms），避免高频 I2C 抢占 CPU/总线
+    if (m->ota_active) return (ui->phase == OLED_UI_PHASE_WAKING);
     if (ui->phase != OLED_UI_PHASE_ACTIVE) return true;
     if (ui->page_trans_p < 1.f) return true;
     if (ui->home_intro_p < 1.f) return true;
@@ -969,6 +972,30 @@ static void apply_soft_curtain(oled_fb_t *fb, float open_p)
     if (bot_y < OLED_HEIGHT) oled_fb_fill_rect(fb, 0, bot_y, OLED_WIDTH, OLED_HEIGHT - bot_y, 0);
 }
 
+static void render_ota_scene(oled_fb_t *fb, const oled_ui_model_t *m)
+{
+    uint8_t pct = (m->ota_pct > 100u) ? 100u : m->ota_pct;
+
+    // 顶栏：左侧 OTA 状态，右侧百分比
+    oled_fb_draw_str(fb, 0, 0, (pct >= 100u) ? "OTA REBOOT..." : "OTA UPDATING", 1);
+    char pbuf[8];
+    snprintf(pbuf, sizeof(pbuf), "%3u%%", (unsigned)pct);
+    oled_fb_draw_str(fb, OLED_WIDTH - 24, 0, pbuf, 1);
+
+    // 分隔线
+    oled_fb_hline(fb, 0, 8, OLED_WIDTH, 1);
+
+    // 居中全宽圆角进度条（x=2..125, y=15..23）
+    const int bx = 2, by = 15, bw = 124, bh = 9, br = 4;
+    oled_fb_round_rect(fb, bx, by, bw, bh, br, 1);
+    int max_fill = bw - 4;
+    int fill = round_i((float)pct * (float)max_fill / 100.f);
+    if (fill > max_fill) fill = max_fill;
+    if (fill > 0) {
+        oled_fb_fill_round_rect(fb, bx + 2, by + 2, fill, bh - 4, 2, 1);
+    }
+}
+
 void oled_ui_render(const oled_ui_t *ui, const oled_ui_model_t *m, oled_fb_t *fb)
 {
     oled_fb_clear(fb);
@@ -977,10 +1004,12 @@ void oled_ui_render(const oled_ui_t *ui, const oled_ui_model_t *m, oled_fb_t *fb
     case OLED_UI_PHASE_ASLEEP:
         break;
     case OLED_UI_PHASE_BOOT:
-        render_boot(fb, ui, m);
+        if (m->ota_active) render_ota_scene(fb, m);
+        else               render_boot(fb, ui, m);
         break;
     case OLED_UI_PHASE_ACTIVE:
-        render_active_scene(fb, ui, m);
+        if (m->ota_active) render_ota_scene(fb, m);
+        else               render_active_scene(fb, ui, m);
         break;
     case OLED_UI_PHASE_SLEEPING: {
         render_active_scene(fb, ui, m);
@@ -991,7 +1020,8 @@ void oled_ui_render(const oled_ui_t *ui, const oled_ui_model_t *m, oled_fb_t *fb
         break;
     }
     case OLED_UI_PHASE_WAKING: {
-        render_active_scene(fb, ui, m);
+        if (m->ota_active) render_ota_scene(fb, m);
+        else               render_active_scene(fb, ui, m);
         float p = anim_remap(ui->phase_t, 0.f, WAKE_CURTAIN_DUR, 0.f, 1.f);
         // 唤醒从中心微缝平滑展开（0.08 -> 1.0），配合 EASE_INOUT 柔光淡入，清晰优雅
         float open_p = 0.08f + 0.92f * anim_ease(ANIM_EASE_INOUT, p);

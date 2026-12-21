@@ -39,15 +39,15 @@ typedef enum {
     BLE_REMOTE_CMD_SET_PCT_Y    = 0x15,  // arg: 0..100 直接设置暖光 Y 亮度百分比
     BLE_REMOTE_CMD_SET_PCT_W    = 0x16,  // arg: 0..100 直接设置白光 W 亮度百分比
 
-    // 方块物理事件码（0x20..0x26，由台灯端 Web 可配置映射表决定最终控灯动作）
+    // 方块物理事件码（0x20..0x27，由台灯端 Web 可配置映射表决定最终控灯动作）
     BLE_REMOTE_EVT_FLIP_UP      = 0x20,  // 翻至正面朝上
     BLE_REMOTE_EVT_FLIP_DOWN    = 0x21,  // 翻至背面倒扣
     BLE_REMOTE_EVT_FLAT_ROT     = 0x22,  // arg: int8_t delta 桌面平放旋转
     BLE_REMOTE_EVT_TILT_ROT     = 0x23,  // arg: int8_t delta 捏起倾斜旋转
-    BLE_REMOTE_EVT_DOUBLE_TAP   = 0x24,  // 桌面轻拍两下（硬件 Double-Tap）
+    BLE_REMOTE_EVT_EDGE_FLICK   = 0x24,  // 单手掀边一下（原 DOUBLE_TAP 槽位，线协议值保持 0x24）
     BLE_REMOTE_EVT_BTN_CLICK    = 0x25,  // 实体按键短按（SW0）
     BLE_REMOTE_EVT_EDGE_STAND   = 0x26,  // arg: 0..3 立在 4 条窄边上
-    BLE_REMOTE_EVT_TRIPLE_TAP   = 0x27,  // 桌面轻拍三下
+    BLE_REMOTE_EVT_BTN_DBLCLICK = 0x27,  // 实体按键双击（SW0，原 TRIPLE_TAP 槽位，线协议值保持 0x27）
 } ble_remote_cmd_t;
 
 typedef struct {

@@ -405,8 +405,8 @@ static void test_remote_id(void)
     app_remote_cfg_t cfg;
     app_state_get_remote_cfg(&cfg);
     CHECK(cfg.flip_power == 1 && cfg.flat_rot == APP_REM_ROT_SELECTED
-          && cfg.double_tap == APP_REM_BTN_SWITCH_CH
-          && cfg.triple_tap == APP_REM_BTN_NEXT_PRESET
+          && cfg.edge_flick == APP_REM_BTN_SWITCH_CH
+          && cfg.btn_dblclick == APP_REM_BTN_NEXT_PRESET
           && cfg.btn_click == APP_REM_BTN_TOGGLE_BOTH
           && cfg.edge_preset == 0,
           "默认手势映射符合预期");

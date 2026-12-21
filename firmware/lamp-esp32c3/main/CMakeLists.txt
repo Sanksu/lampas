@@ -20,6 +20,8 @@ idf_component_register(
         "ble_remote.c"
         "ha_mqtt_proto.c"
         "ha_mqtt.c"
+        "ota_validate.c"
+        "ota_mgr.c"
     INCLUDE_DIRS "."
     EMBED_FILES
         "web/index.html.gz"
@@ -40,5 +42,7 @@ idf_component_register(
         lwip
         bt
         mqtt
+        app_update
+        esp_app_format
         common
 )

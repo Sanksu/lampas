@@ -14,20 +14,16 @@ LOG_MODULE_REGISTER(lsm6dsv, LOG_LEVEL_INF);
 #define REG_CTRL8             0x17u
 #define REG_OUTX_L_G          0x22u
 #define REG_WAKE_UP_SRC       0x45u
-#define REG_TAP_SRC           0x46u
+#define REG_TAP_SRC           0x46u   // 仅用于切模式读清锁存状态（硬件 Tap 已关闭）
 #define REG_FUNCTIONS_ENABLE  0x50u
-#define REG_TAP_CFG0          0x56u
-#define REG_TAP_CFG1          0x57u
-#define REG_TAP_CFG2          0x58u
-#define REG_TAP_THS_6D        0x59u
-#define REG_TAP_DUR           0x5Au
+#define REG_TAP_CFG0          0x56u   // 仅用于配置 LIR=1（中断锁存）
 #define REG_WAKE_UP_THS       0x5Bu
 #define REG_WAKE_UP_DUR       0x5Cu
 #define REG_MD1_CFG           0x5Eu
 
 #define LSM6DSV_WHO_AM_I_VAL  0x70u
 
-// 灵敏度换算系数（FS_XL = ±4g -> 0.122 mg/LSB，直拍顶面 1~3g 不饱和削顶；FS_G = ±1000dps -> 35 mdps/LSB）
+// 灵敏度换算系数（FS_XL = ±4g -> 0.122 mg/LSB；FS_G = ±1000dps -> 35 mdps/LSB）
 #define ACCEL_SENS_4G         0.000122f
 #define GYRO_SENS_1000DPS     0.035f
 
@@ -92,7 +88,7 @@ int lsm6dsv_init(lsm6dsv_dev_t *dev)
     rc = reg_write(dev, REG_CTRL3, 0x44u);
     if (rc != 0) return rc;
 
-    // 量程：Gyro ±1000 dps (CTRL6=0x03)，Accel ±4g (CTRL8=0x01，直拍顶面不削顶，Tap 步进 125mg/格)
+    // 量程：Gyro ±1000 dps (CTRL6=0x03)，Accel ±4g (CTRL8=0x01)
     rc = reg_write(dev, REG_CTRL6, 0x03u);
     if (rc != 0) return rc;
     rc = reg_write(dev, REG_CTRL8, 0x01u);
@@ -116,12 +112,12 @@ int lsm6dsv_set_active(lsm6dsv_dev_t *dev)
     // 先屏蔽 INT1 切换 ODR，等待滤波器稳定并清空切换瞬态锁存
     int rc = reg_write(dev, REG_MD1_CFG, 0x00u);
     if (rc != 0) return rc;
-    // Accel 120 Hz High-Perf (0x06，功耗较 1920Hz 大降) + Gyro 60 Hz High-Perf (0x05)
+    // Accel 120 Hz High-Perf (0x06) + Gyro 120 Hz High-Perf (0x06，匹配 100Hz 轮询减少重复读旧帧)
     rc = reg_write(dev, REG_CTRL1, 0x06u);
     if (rc != 0) return rc;
-    rc = reg_write(dev, REG_CTRL2, 0x05u);
+    rc = reg_write(dev, REG_CTRL2, 0x06u);
     if (rc != 0) return rc;
-    k_msleep(25);
+    k_msleep(40); // 留足 Gyro Power-Down -> Active 上电建立时间，避开唤醒首帧瞬态零偏
     uint8_t dummy = 0;
     (void)reg_read(dev, REG_TAP_SRC, &dummy, 1);
     (void)reg_read(dev, REG_WAKE_UP_SRC, &dummy, 1);

@@ -121,10 +121,10 @@ typedef struct {
     uint8_t flip_power;   // 0=禁用, 1=正面开/倒扣关
     uint8_t flat_rot;     // app_rem_rot_act_t
     uint8_t tilt_rot;     // app_rem_rot_act_t
-    uint8_t double_tap;   // app_rem_btn_act_t
+    uint8_t edge_flick;   // app_rem_btn_act_t（单手掀边；NVS 字节偏移与旧 double_tap 一致）
     uint8_t btn_click;    // app_rem_btn_act_t
     uint8_t edge_preset;  // 0=禁用, 1=4窄边直达预设 0..3
-    uint8_t triple_tap;   // app_rem_btn_act_t（轻拍三下）
+    uint8_t btn_dblclick; // app_rem_btn_act_t（按键双击；NVS 字节偏移与旧 triple_tap 一致）
 } app_remote_cfg_t;
 
 void app_state_get_remote_cfg(app_remote_cfg_t *out);

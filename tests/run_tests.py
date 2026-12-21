@@ -228,6 +228,24 @@ def main() -> int:
         libs=["-lm"],
     )
 
+    # 11) ec11（文件级静态状态与定时器，每个场景独立进程）
+    run_suite(
+        "test_ec11",
+        "ec11",
+        [MAIN / "ec11.c", TESTS / "test_ec11.c", STUBS / "stubs.c", STUBS / "gpio_stubs.c"],
+        scenarios=[
+            ("normal", "ec11/常规正交解码、弹跳与长短按"),
+            ("boot", "ec11/上电初始相位与按住上电防误触"),
+        ],
+    )
+
+    # 12) ota_validate
+    run_suite(
+        "test_ota_validate",
+        "ota_validate",
+        [MAIN / "ota_validate.c", TESTS / "test_ota_validate.c"],
+    )
+
     print(f"=== 结果: {total_pass} passed, {total_fail} failed ===")
     return 0 if total_fail == 0 else 1
 

@@ -66,11 +66,12 @@ static bool     s_adv_active = false;
 static int64_t  s_adv_stop_at_ms = 0;
 static K_MUTEX_DEFINE(s_adv_lock);
 
-// 静止 15 秒后进入低功耗监听模式；活跃态 100Hz 无阻塞采样确保旋转线性跟手、轻拍零漏检
-#define IDLE_SLEEP_MS       15000
-#define SAMPLE_PERIOD_MS    10
-#define ADV_BURST_MS        150
-#define IMPORTANT_GUARD_MS  130     // 关键离散事件（翻面/连拍/按键）至少独占广播 130ms，不被旋转覆盖
+// 静止 15 秒后进入低功耗监听模式；活跃态 100Hz 无阻塞采样确保旋转线性跟手、掀边零漏检
+#define IDLE_SLEEP_MS            15000
+#define SAMPLE_PERIOD_MS         10
+#define ADV_BURST_ROT_MS         150
+#define ADV_BURST_IMPORTANT_MS   260     // 翻面开关/掀边/按键等单次关键事件加长广播，抵御调光后 Wi-Fi 突发干扰
+#define IMPORTANT_GUARD_MS       130     // 关键离散事件（翻面/掀边/按键）至少独占广播 130ms，不被旋转覆盖
 
 static void adv_stop_work_fn(struct k_work *work)
 {
@@ -144,8 +145,11 @@ static int send_remote_cmd(uint8_t cmd, int8_t arg)
         if (rc == 0) s_adv_active = true;
     }
     if (rc == 0) {
-        s_adv_stop_at_ms = k_uptime_get() + ADV_BURST_MS;
-        k_work_reschedule(&s_adv_stop_work, K_MSEC(ADV_BURST_MS));
+        int burst_ms = (cmd == BLE_REMOTE_EVT_FLAT_ROT || cmd == BLE_REMOTE_EVT_TILT_ROT)
+                           ? ADV_BURST_ROT_MS
+                           : ADV_BURST_IMPORTANT_MS;
+        s_adv_stop_at_ms = k_uptime_get() + burst_ms;
+        k_work_reschedule(&s_adv_stop_work, K_MSEC(burst_ms));
     }
     k_mutex_unlock(&s_adv_lock);
     if (rc != 0) {
@@ -258,7 +262,7 @@ int main(void)
     cube_gesture_init(&gest);
     bool sleeping = false;
 
-    // SW0 (P0.06) 按键状态机：短按 1 下发 BTN_CLICK（切单/双路）/ 双击发 TRIPLE_TAP（切预设）/ 长按 5s 配对
+    // SW0 (P0.06) 按键状态机：短按 1 下发 BTN_CLICK（切单/双路）/ 双击发 BTN_DBLCLICK（切预设）/ 长按 5s 配对
     bool btn_prev = false;
     bool btn_long_fired = false;
     int64_t btn_down_ms = 0;
@@ -275,7 +279,7 @@ int main(void)
         poll_usb_commands();
 
         if (sleeping) {
-            // 等待 INT1 运动/敲击中断或 SW0 按键唤醒；每 500ms 兜底检查一次姿态变化，
+            // 等待 INT1 运动唤醒中断或 SW0 按键唤醒；每 500ms 兜底检查一次姿态变化，
             // 彻底杜绝轻柔慢翻或 INT1 锁存导致的“休眠后翻面关灯失效”问题。
             int wrc = k_sem_take(&s_wake_sem, K_MSEC(500));
             poll_usb_commands();
@@ -301,7 +305,7 @@ int main(void)
 
         int64_t now = k_uptime_get();
 
-        // 处理 SW0 (P0.06) 按键：短按 1 下发 BTN_CLICK（单/双路）/ 双击发 TRIPLE_TAP（下一预设）/ 长按 5s 配对
+        // 处理 SW0 (P0.06) 按键：短按 1 下发 BTN_CLICK（单/双路）/ 双击发 BTN_DBLCLICK（下一预设）/ 长按 5s 配对
         if (gpio_is_ready_dt(&s_btn)) {
             bool pressed = (gpio_pin_get_dt(&s_btn) > 0);
             if (pressed || btn_clicks > 0) {
@@ -325,7 +329,7 @@ int main(void)
                     if (btn_clicks >= 2) {
                         btn_clicks = 0;
                         rot_pend_arg = 0;
-                        send_remote_cmd(BLE_REMOTE_EVT_TRIPLE_TAP, 0);
+                        send_remote_cmd(BLE_REMOTE_EVT_BTN_DBLCLICK, 0);
                         important_guard_until_ms = now + IMPORTANT_GUARD_MS;
                     }
                 }
@@ -338,7 +342,7 @@ int main(void)
             btn_prev = pressed;
         }
 
-        // 活跃态每次循环均读取锁存的硬件敲击/唤醒事件，确保不漏任何一次敲击
+        // 活跃态读取并清除锁存的 INT1 唤醒事件标志（硬件 Tap 已关闭，仅保留接口读清状态）
         bool single_tap = false, wake_up = false;
         uint8_t raw_tap = 0;
         s_int_pending = false;
@@ -367,6 +371,10 @@ int main(void)
                     send_remote_cmd(act.cmd, act.arg);
                     important_guard_until_ms = s.now_ms + IMPORTANT_GUARD_MS;
                 }
+            }
+            if (s.az < -0.35f) {
+                // 已倒扣朝向背面时立即丢弃未发出的旋转尾包，避免调光后立刻翻面关灯被尾包干扰
+                rot_pend_arg = 0;
             }
             if (rot_pend_arg != 0
                 && s.now_ms >= important_guard_until_ms

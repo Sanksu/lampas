@@ -221,16 +221,16 @@ static void execute_cmd(const ble_remote_frame_t *f)
         exec_rot_action(cfg.tilt_rot, f->arg);
         break;
     }
-    case BLE_REMOTE_EVT_DOUBLE_TAP: {
+    case BLE_REMOTE_EVT_EDGE_FLICK: {
         app_remote_cfg_t cfg;
         app_state_get_remote_cfg(&cfg);
-        exec_btn_action(cfg.double_tap);
+        exec_btn_action(cfg.edge_flick);
         break;
     }
-    case BLE_REMOTE_EVT_TRIPLE_TAP: {
+    case BLE_REMOTE_EVT_BTN_DBLCLICK: {
         app_remote_cfg_t cfg;
         app_state_get_remote_cfg(&cfg);
-        exec_btn_action(cfg.triple_tap);
+        exec_btn_action(cfg.btn_dblclick);
         break;
     }
     case BLE_REMOTE_EVT_BTN_CLICK: {
@@ -258,6 +258,8 @@ static void execute_cmd(const ble_remote_frame_t *f)
 
 #if CONFIG_BT_ENABLED && CONFIG_BT_NIMBLE_ENABLED
 static uint8_t s_own_addr_type = BLE_OWN_ADDR_PUBLIC;
+static volatile bool s_ble_synced = false;
+static volatile bool s_paused = false;
 
 static void start_passive_scan(void);
 
@@ -292,8 +294,10 @@ static int on_gap_event(struct ble_gap_event *ev, void *arg)
             execute_cmd(&frame);
         }
     } else if (ev->type == BLE_GAP_EVENT_DISC_COMPLETE) {
-        // 扫描意外结束时自动恢复
-        start_passive_scan();
+        // 扫描意外结束时自动恢复（OTA 主动暂停期间不重启）
+        if (!s_paused) {
+            start_passive_scan();
+        }
     }
     return 0;
 }
@@ -326,7 +330,10 @@ static void on_ble_sync(void)
         ESP_LOGW(TAG, "ble_hs_id_infer_auto failed");
         return;
     }
-    start_passive_scan();
+    s_ble_synced = true;
+    if (!s_paused) {
+        start_passive_scan();
+    }
 }
 
 static void ble_host_task(void *param)
@@ -429,4 +436,24 @@ void ble_remote_reload_bound(void)
     ble_remote_rx_init_list(&s_rx, ids, (size_t)n);
     unlock();
     ESP_LOGI(TAG, "reloaded bound remotes (%d)", n);
+}
+
+void ble_remote_set_paused(bool paused)
+{
+#if CONFIG_BT_ENABLED && CONFIG_BT_NIMBLE_ENABLED
+    s_paused = paused;
+    if (!s_ble_synced) return;
+    if (paused) {
+        if (ble_gap_disc_active()) {
+            int rc = ble_gap_disc_cancel();
+            ESP_LOGI(TAG, "BLE passive scan paused (rc=%d)", rc);
+        }
+    } else {
+        if (!ble_gap_disc_active()) {
+            start_passive_scan();
+        }
+    }
+#else
+    (void)paused;
+#endif
 }

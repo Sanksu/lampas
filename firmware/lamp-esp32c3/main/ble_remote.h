@@ -7,6 +7,9 @@
 // 启动 NimBLE Observer 被动扫描（初始化失败只降级无线遥控，不影响灯/WiFi/OLED）
 void ble_remote_start(void);
 
+// 暂停/恢复 BLE 被动扫描（供 OTA 升级期间释放射频时隙，提升 Wi-Fi 稳定性）
+void ble_remote_set_paused(bool paused);
+
 // 配对与多设备绑定管理（供 HTTP /api/remote/* 与 OLED UI 调用）
 void     ble_remote_start_pairing(int duration_sec);
 bool     ble_remote_is_pairing(void);

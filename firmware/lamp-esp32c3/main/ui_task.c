@@ -9,6 +9,7 @@
 #include "dim_ctrl.h"
 #include "wifi_mgr.h"
 #include "ble_remote.h"
+#include "ota_mgr.h"
 #include "ec11.h"
 #include "oled_fb.h"
 #include "oled_ssd1306.h"
@@ -94,6 +95,8 @@ static void build_model(oled_ui_model_t *m)
     m->ble_pairing   = ble_remote_is_pairing();
     m->master        = st.master;
     m->lamp_swap     = app_state_get_lamp_swap();
+    m->ota_active    = ota_mgr_is_active();
+    m->ota_pct       = ota_mgr_progress();
     m->boot_style    = app_state_get_boot_style();
     uint16_t sleep_sec = app_state_get_oled_sleep_sec();
     if (sleep_sec > 0) {
@@ -220,11 +223,13 @@ static void ui_task(void *arg)
 
     TickType_t last_draw = xTaskGetTickCount();
     while (1) {
-        // 1) 消费 EC11 事件
+        // 1) 消费 EC11 事件（OTA 升级期间忽略旋钮输入，防止误操作触发状态/NVS 写）
+        bool ota_active = ota_mgr_is_active();
         bool had_input = false;
         if (s_ec11_ok) {
             ec11_event_t e;
             while ((e = ec11_poll()) != EC11_EVT_NONE) {
+                if (ota_active) continue;
                 if (s_oled_ok) oled_ui_skip_boot(&s_ui);
                 handle_ec11(e);
                 had_input = true;
@@ -236,11 +241,11 @@ static void ui_task(void *arg)
             continue;
         }
 
-        // 2) 空闲休眠 / 唤醒状态切换
+        // 2) 空闲休眠 / 唤醒状态切换（OTA 期间常亮显示进度）
         int64_t now_us = esp_timer_get_time();
         int64_t idle = now_us - s_last_activity_us;
         uint16_t sleep_sec = app_state_get_oled_sleep_sec();
-        bool want_sleep = (sleep_sec > 0) && (idle > (int64_t)sleep_sec * 1000000LL);
+        bool want_sleep = !ota_active && (sleep_sec > 0) && (idle > (int64_t)sleep_sec * 1000000LL);
         bool force_flush = false;
 
         if (want_sleep) {

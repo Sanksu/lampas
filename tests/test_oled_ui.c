@@ -452,6 +452,45 @@ static void test_boot_styles_and_replay(void)
     CHECK(ui.phase == OLED_UI_PHASE_ACTIVE, "PILL_WIPE 重播按期完成并回到 ACTIVE");
 }
 
+// 8) OTA 升级进度页面：高亮对比度、低频刷新、进度条像素单调增长
+static void test_ota_progress_view(void)
+{
+    oled_ui_model_t m = make_home_model();
+    m.master = false;   // 即使原本关灯柔暗，进入 OTA 也应升至高亮档
+    oled_ui_t ui;
+    oled_fb_t fb0, fb50, fb100;
+    oled_fb_init(&fb0);
+    oled_fb_init(&fb50);
+    oled_fb_init(&fb100);
+    oled_ui_init(&ui, &m);
+    oled_ui_skip_boot(&ui);
+    for (int i = 0; i < 100; i++) oled_ui_tick(&ui, &m, DT);
+    CHECK(oled_ui_contrast(&ui) == OLED_UI_CONTRAST_OFF, "OTA 前关灯态为低亮档");
+
+    m.ota_active = true;
+    m.ota_pct = 0;
+    for (int i = 0; i < 100; i++) oled_ui_tick(&ui, &m, DT);
+    CHECK(oled_ui_contrast(&ui) == OLED_UI_CONTRAST_ON, "OTA 期间强制恢复高亮对比度");
+    CHECK(!oled_ui_is_animating(&ui, &m), "OTA 期间关闭高频动画刷新以节省 I2C/CPU");
+    oled_ui_render(&ui, &m, &fb0);
+
+    m.ota_pct = 50;
+    oled_ui_render(&ui, &m, &fb50);
+
+    m.ota_pct = 100;
+    oled_ui_render(&ui, &m, &fb100);
+
+    int bar0   = count_lit_pixels(&fb0,   4, 17, 124, 22);
+    int bar50  = count_lit_pixels(&fb50,  4, 17, 124, 22);
+    int bar100 = count_lit_pixels(&fb100, 4, 17, 124, 22);
+    CHECK(bar0 == 0 && bar50 > 150 && bar100 > bar50 * 3 / 2,
+          "OTA 进度条内部填充随进度单调增长（0%%=%d, 50%%=%d, 100%%=%d）",
+          bar0, bar50, bar100);
+    CHECK(oled_fb_hash(&fb0) != oled_fb_hash(&fb50) &&
+          oled_fb_hash(&fb50) != oled_fb_hash(&fb100),
+          "不同 OTA 进度渲染帧指纹互异");
+}
+
 static void run_visual_preview(void)
 {
     oled_ui_model_t m = make_home_model();
@@ -485,6 +524,7 @@ int main(int argc, char **argv)
     test_config_page_transition_and_marquee();
     test_sleep_and_wake_curtain();
     test_boot_styles_and_replay();
+    test_ota_progress_view();
     printf("\n=== 结果: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

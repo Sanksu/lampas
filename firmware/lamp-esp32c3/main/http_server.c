@@ -15,6 +15,8 @@
 //   POST /api/boot?mode=0        → 设置上电策略（0 恢复/1 全开/2 全关）
 //   GET  /api/name               → {"device":"...","ap":"...","apOn":bool}
 //   POST /api/name (JSON body)   → 设置设备名 / AP 名
+//   GET  /api/ota                → 当前固件版本、编译时间、运行/目标分区与单槽上限
+//   POST /api/ota  (raw .bin)    → 本地流式 OTA 刷写，校验通过后切换分区并重启
 // WS：  /ws  → 状态变化时推送与 /api/state 同结构的 JSON
 // 静态：/ → index.html.gz，/app.js → app.js.gz，/style.css → style.css.gz（浏览器解压）
 #include "http_server.h"
@@ -25,6 +27,7 @@
 #include "ui_task.h"        // ui_touch：网页操作也唤醒 OLED
 #include "ble_remote.h"     // 无线旋钮（CH592F）配对/解绑
 #include "ha_mqtt.h"        // Home Assistant MQTT Discovery 配置
+#include "ota_mgr.h"        // 本地流式 OTA 升级与固件信息
 #include "esp_http_server.h"
 #include "esp_netif.h"      // esp_ip4addr_aton（静态 IP 校验）
 #include "esp_log.h"
@@ -593,8 +596,9 @@ static void send_remote_json(httpd_req_t *req)
     cJSON_AddNumberToObject(cj, "flip", cfg.flip_power);
     cJSON_AddNumberToObject(cj, "flatRot", cfg.flat_rot);
     cJSON_AddNumberToObject(cj, "tiltRot", cfg.tilt_rot);
-    cJSON_AddNumberToObject(cj, "doubleTap", cfg.double_tap);
-    cJSON_AddNumberToObject(cj, "tripleTap", cfg.triple_tap);
+    // JSON 键名 doubleTap / tripleTap 保持历史名称以兼容 Web、配置备份与 MCP 客户端
+    cJSON_AddNumberToObject(cj, "doubleTap", cfg.edge_flick);
+    cJSON_AddNumberToObject(cj, "tripleTap", cfg.btn_dblclick);
     cJSON_AddNumberToObject(cj, "btnClick", cfg.btn_click);
     cJSON_AddNumberToObject(cj, "edgePreset", cfg.edge_preset);
 
@@ -676,8 +680,8 @@ static esp_err_t api_remote_config_post(httpd_req_t *req)
     if ((v = cJSON_GetObjectItem(j, "flip"))       && cJSON_IsNumber(v)) cfg.flip_power  = (uint8_t)v->valueint;
     if ((v = cJSON_GetObjectItem(j, "flatRot"))    && cJSON_IsNumber(v)) cfg.flat_rot    = (uint8_t)v->valueint;
     if ((v = cJSON_GetObjectItem(j, "tiltRot"))    && cJSON_IsNumber(v)) cfg.tilt_rot    = (uint8_t)v->valueint;
-    if ((v = cJSON_GetObjectItem(j, "doubleTap"))  && cJSON_IsNumber(v)) cfg.double_tap  = (uint8_t)v->valueint;
-    if ((v = cJSON_GetObjectItem(j, "tripleTap"))  && cJSON_IsNumber(v)) cfg.triple_tap  = (uint8_t)v->valueint;
+    if ((v = cJSON_GetObjectItem(j, "doubleTap"))  && cJSON_IsNumber(v)) cfg.edge_flick   = (uint8_t)v->valueint;
+    if ((v = cJSON_GetObjectItem(j, "tripleTap"))  && cJSON_IsNumber(v)) cfg.btn_dblclick = (uint8_t)v->valueint;
     if ((v = cJSON_GetObjectItem(j, "btnClick"))   && cJSON_IsNumber(v)) cfg.btn_click   = (uint8_t)v->valueint;
     if ((v = cJSON_GetObjectItem(j, "edgePreset")) && cJSON_IsNumber(v)) cfg.edge_preset = (uint8_t)v->valueint;
     cJSON_Delete(j);
@@ -734,8 +738,8 @@ static esp_err_t api_config_export_get(httpd_req_t *req)
     cJSON_AddNumberToObject(cj, "flip", rcfg.flip_power);
     cJSON_AddNumberToObject(cj, "flatRot", rcfg.flat_rot);
     cJSON_AddNumberToObject(cj, "tiltRot", rcfg.tilt_rot);
-    cJSON_AddNumberToObject(cj, "doubleTap", rcfg.double_tap);
-    cJSON_AddNumberToObject(cj, "tripleTap", rcfg.triple_tap);
+    cJSON_AddNumberToObject(cj, "doubleTap", rcfg.edge_flick);
+    cJSON_AddNumberToObject(cj, "tripleTap", rcfg.btn_dblclick);
     cJSON_AddNumberToObject(cj, "btnClick", rcfg.btn_click);
     cJSON_AddNumberToObject(cj, "edgePreset", rcfg.edge_preset);
 
@@ -837,8 +841,8 @@ static esp_err_t api_config_import_post(httpd_req_t *req)
         if ((f = cJSON_GetObjectItem(v, "flip"))       && cJSON_IsNumber(f)) rcfg.flip_power  = (uint8_t)f->valueint;
         if ((f = cJSON_GetObjectItem(v, "flatRot"))    && cJSON_IsNumber(f)) rcfg.flat_rot    = (uint8_t)f->valueint;
         if ((f = cJSON_GetObjectItem(v, "tiltRot"))    && cJSON_IsNumber(f)) rcfg.tilt_rot    = (uint8_t)f->valueint;
-        if ((f = cJSON_GetObjectItem(v, "doubleTap"))  && cJSON_IsNumber(f)) rcfg.double_tap  = (uint8_t)f->valueint;
-        if ((f = cJSON_GetObjectItem(v, "tripleTap"))  && cJSON_IsNumber(f)) rcfg.triple_tap  = (uint8_t)f->valueint;
+        if ((f = cJSON_GetObjectItem(v, "doubleTap"))  && cJSON_IsNumber(f)) rcfg.edge_flick   = (uint8_t)f->valueint;
+        if ((f = cJSON_GetObjectItem(v, "tripleTap"))  && cJSON_IsNumber(f)) rcfg.btn_dblclick = (uint8_t)f->valueint;
         if ((f = cJSON_GetObjectItem(v, "btnClick"))   && cJSON_IsNumber(f)) rcfg.btn_click   = (uint8_t)f->valueint;
         if ((f = cJSON_GetObjectItem(v, "edgePreset")) && cJSON_IsNumber(f)) rcfg.edge_preset = (uint8_t)f->valueint;
         app_state_set_remote_cfg(&rcfg);
@@ -1136,6 +1140,116 @@ static esp_err_t api_net_clear_post(httpd_req_t *req)
     return ESP_OK;
 }
 
+// ---------- REST: /api/ota（本地流式 OTA 升级）----------
+static esp_err_t send_ota_err(httpd_req_t *req, const char *http_status, const char *msg)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", false);
+    cJSON_AddStringToObject(root, "error", msg ? msg : "ota failed");
+    char *s = cJSON_PrintUnformatted(root);
+    httpd_resp_set_status(req, http_status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_sendstr(req, s ? s : "{\"ok\":false,\"error\":\"ota failed\"}");
+    free(s);
+    cJSON_Delete(root);
+    return ESP_FAIL;
+}
+
+static esp_err_t api_ota_get(httpd_req_t *req)
+{
+    ota_info_t info;
+    ota_mgr_get_info(&info);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "version", info.version);
+    cJSON_AddStringToObject(root, "project", info.project);
+    cJSON_AddStringToObject(root, "date", info.date);
+    cJSON_AddStringToObject(root, "time", info.time);
+    cJSON_AddStringToObject(root, "partition", info.running_part);
+    cJSON_AddStringToObject(root, "next", info.next_part);
+    cJSON_AddNumberToObject(root, "maxSize", (double)info.max_size);
+    cJSON_AddBoolToObject(root, "pendingVerify", info.pending_verify);
+    cJSON_AddBoolToObject(root, "updating", info.in_progress);
+    cJSON_AddNumberToObject(root, "progress", info.progress_pct);
+
+    char *s = cJSON_PrintUnformatted(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_sendstr(req, s ? s : "{}");
+    free(s);
+    cJSON_Delete(root);
+    return ESP_OK;
+}
+
+static esp_err_t api_ota_post(httpd_req_t *req)
+{
+    if (req->content_len <= 0) {
+        return send_ota_err(req, "400 Bad Request", "empty body (Content-Length required)");
+    }
+
+    char err_msg[96] = {0};
+    esp_err_t err = ota_mgr_begin((size_t)req->content_len, err_msg, sizeof(err_msg));
+    if (err != ESP_OK) {
+        const char *st = (err == ESP_ERR_INVALID_STATE) ? "409 Conflict"
+                       : (err == ESP_ERR_INVALID_SIZE)  ? "400 Bad Request"
+                                                        : "500 Internal Server Error";
+        return send_ota_err(req, st, err_msg);
+    }
+
+    const size_t BUF_SZ = 4096u;
+    uint8_t *buf = (uint8_t *)malloc(BUF_SZ);
+    if (!buf) {
+        ota_mgr_abort();
+        return send_ota_err(req, "500 Internal Server Error", "out of memory");
+    }
+
+    size_t remaining = (size_t)req->content_len;
+    int timeouts = 0;
+    while (remaining > 0) {
+        size_t chunk = (remaining > BUF_SZ) ? BUF_SZ : remaining;
+        int r = httpd_req_recv(req, (char *)buf, chunk);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts >= 3) {
+                free(buf);
+                ota_mgr_abort();
+                return send_ota_err(req, "408 Request Timeout", "upload timed out");
+            }
+            continue;
+        }
+        if (r <= 0) {
+            free(buf);
+            ota_mgr_abort();
+            return send_ota_err(req, "400 Bad Request", "upload interrupted");
+        }
+        timeouts = 0;
+        err = ota_mgr_write(buf, (size_t)r, err_msg, sizeof(err_msg));
+        if (err != ESP_OK) {
+            free(buf);
+            ota_mgr_abort();
+            const char *st = (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_SIZE)
+                             ? "400 Bad Request" : "500 Internal Server Error";
+            return send_ota_err(req, st, err_msg);
+        }
+        remaining -= (size_t)r;
+    }
+    free(buf);
+
+    err = ota_mgr_finish(err_msg, sizeof(err_msg));
+    if (err != ESP_OK) {
+        ota_mgr_abort();
+        return send_ota_err(req, "400 Bad Request", err_msg);
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_sendstr(req, "{\"ok\":true,\"rebooting\":true}");
+
+    // 留出 800ms 让 HTTP 响应完整送达客户端再重启切换新分区
+    ota_mgr_reboot_delayed(800);
+    return ESP_OK;
+}
+
 // ---------- 静态资源 ----------
 static esp_err_t send_gz(httpd_req_t *req, const uint8_t *start, const uint8_t *end, const char *ctype)
 {
@@ -1173,7 +1287,8 @@ void http_server_start(void)
     config.max_open_sockets = 7;
     config.lru_purge_enable = true;
     config.stack_size = 8192;
-    // 须 > 实际注册的 handler 数（本文件 30 个 + captive_portal 的 11 个 = 41），留足余量
+    config.recv_wait_timeout = 15;
+    // 须 > 实际注册的 handler 数（本文件 32 个 + captive_portal 的 11 个 = 43），留足余量
     config.max_uri_handlers = 48;
     // captive portal 的 /browsernetworktime/* 需要通配匹配；其余路径都是精确匹配，行为不变
     config.uri_match_fn = httpd_uri_match_wildcard;
@@ -1207,6 +1322,8 @@ void http_server_start(void)
     httpd_uri_t name_post = { .uri="/api/name",  .method=HTTP_POST,.handler=api_name_post };
     httpd_uri_t net_post  = { .uri="/api/net",   .method=HTTP_POST,.handler=api_net_post };
     httpd_uri_t net_clear = { .uri="/api/net/clear", .method=HTTP_POST,.handler=api_net_clear_post };
+    httpd_uri_t ota_get   = { .uri="/api/ota",   .method=HTTP_GET, .handler=api_ota_get };
+    httpd_uri_t ota_post  = { .uri="/api/ota",   .method=HTTP_POST,.handler=api_ota_post };
     httpd_uri_t ws_uri    = { .uri="/ws", .method=HTTP_GET, .handler=ws_handler,
                               .is_websocket=true, .supported_subprotocol=NULL };
     httpd_uri_t idx_uri   = { .uri="/",          .method=HTTP_GET, .handler=index_handler };
@@ -1239,6 +1356,8 @@ void http_server_start(void)
     httpd_register_uri_handler(s_server, &name_post);
     httpd_register_uri_handler(s_server, &net_post);
     httpd_register_uri_handler(s_server, &net_clear);
+    httpd_register_uri_handler(s_server, &ota_get);
+    httpd_register_uri_handler(s_server, &ota_post);
     httpd_register_uri_handler(s_server, &ws_uri);
     httpd_register_uri_handler(s_server, &idx_uri);
     httpd_register_uri_handler(s_server, &js_uri);

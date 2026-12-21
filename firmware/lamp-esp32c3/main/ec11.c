@@ -14,7 +14,8 @@ static const char *TAG = "ec11";
 
 static QueueHandle_t s_q;
 
-// ---- 正交解码状态机（4x 解码取 2 步判一格，避免抖动误判）----
+// ---- 正交解码状态机（全定位 EC11：4x 解码每 4 步 = 1 个机械刻度）----
+#define QUAD_STEPS_PER_DETENT 4
 static const int8_t QUAD_TABLE[16] = {
     0, -1,  1,  0,
     1,  0,  0, -1,
@@ -51,11 +52,12 @@ static void timer_cb(void *arg)
         s_prev_ab = ab;
         if (dir != 0) {
             s_acc += dir;
-            // 累积到 ±2 视为一格（4x 解码的半格判定，兼顾手感与抗抖）
-            if (s_acc >= 2) {
+            // 全定位 EC11 每 1 个机械刻度经历 1 个完整正交周期（±4 步），
+            // 与无线旋钮 knob_logic 保持一致，避免单刻度触发两格及半格晃动误判
+            if (s_acc >= QUAD_STEPS_PER_DETENT) {
                 s_acc = 0;
                 push(EC11_EVT_ROTATE_CW);
-            } else if (s_acc <= -2) {
+            } else if (s_acc <= -QUAD_STEPS_PER_DETENT) {
                 s_acc = 0;
                 push(EC11_EVT_ROTATE_CCW);
             }
@@ -123,6 +125,12 @@ bool ec11_init(void)
         ESP_LOGW(TAG, "gpio_config failed, EC11 disabled");
         return false;
     }
+
+    // 按当前物理电平初始化 A/B 相位，避免上电停在非静止位置时首拍偏移
+    int a = gpio_get_level(PIN_EC11_A);
+    int b = gpio_get_level(PIN_EC11_B);
+    s_prev_ab = (uint8_t)((a << 1) | b);
+    s_acc = 0;
 
     // 按住旋钮上电时，这次按压已经在开临时热点时用掉了：
     // 把当前电平当作初始稳定态，消抖后不会判成长按/短按，直到松开再按才算新的一次。
