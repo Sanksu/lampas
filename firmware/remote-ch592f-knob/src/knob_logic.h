@@ -28,7 +28,8 @@ typedef struct {
     int8_t  q_accum;                // 四分之一格积分（全定位 EC11 每 4 步 = 1 定位格）
     int     rot_accum;              // 普通旋转待发步数
     int     press_rot_accum;        // 按住旋转待发步数
-    int64_t rot_window_start_ms;    // 聚合窗口起点
+    int64_t rot_window_start_ms;    // 普通旋转聚合窗口起点
+    int64_t press_rot_window_ms;    // 按住旋转聚合窗口起点
     bool    btn_pressed;
     bool    btn_rotated;            // 本次按住期间是否发生过旋转（屏蔽短/长按与配对）
     bool    btn_pair_fired;         // 本次按住是否已触发 5s 配对

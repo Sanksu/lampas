@@ -34,6 +34,7 @@ const uint8_t MacAddr[6] = { 0x84, 0xC2, 0xE4, 0x03, 0x02, 0x02 };
 #define KNOB_EVT_STOP_ADV           0x0002u
 #define KNOB_EVT_LED_OFF            0x0004u
 #define KNOB_EVT_KEEP_AWAKE         0x0008u
+#define KNOB_EVT_GPIO_WAKE          0x0010u   // GPIO 唤醒中断置位，阻断 TMOS 在进睡窗口误入 LowPower
 
 // 活跃态每 2ms（3 * 625us = 1.875ms）保活一次：小于 WAKE_UP_RTC_MAX_TIME + SLEEP_RTC_MIN_TIME，
 // 使 TMOS 在交互活跃期内不进入 LowPower_Sleep；空闲休眠时停止该事件即可立刻进入 ~1.5uA Sleep。
@@ -59,7 +60,7 @@ static volatile gapRole_States_t s_gap_state = GAPROLE_INIT;
 static bool s_adv_active = false;
 static bool s_adv_pending_start = false;
 static bool s_led_active = false;
-static bool s_awake = false;
+static volatile bool s_awake = false;
 static bool s_btn_debounced = false;
 static bool s_btn_raw_last = false;
 static int64_t s_btn_change_ms = 0;
@@ -92,18 +93,26 @@ static void led_hw_set(bool on)
 #endif
 }
 
-// 按 PB15/PB14/PB13 当前物理电平动态将中断边沿设为“相反边沿”（高->下降沿，低->上升沿）
+// 按 PB15/PB14/PB13 当前物理电平动态将中断边沿设为“相反边沿”（高->下降沿，低->上升沿）。
+// 调用方须已关闭全局中断；返回 true 表示电平稳定且已清除中断标志，false 表示仍在快速抖动。
+static bool arm_ec11_wakeup_irqs_locked(void)
+{
+    for (int retry = 0; retry < 4; retry++) {
+        uint32_t port = R32_PB_PIN;
+        GPIOB_ITModeCfg(EC11_A_MASK,   (port & EC11_A_MASK)   ? GPIO_ITMode_FallEdge : GPIO_ITMode_RiseEdge);
+        GPIOB_ITModeCfg(EC11_B_MASK,   (port & EC11_B_MASK)   ? GPIO_ITMode_FallEdge : GPIO_ITMode_RiseEdge);
+        GPIOB_ITModeCfg(EC11_KEY_MASK, (port & EC11_KEY_MASK) ? GPIO_ITMode_FallEdge : GPIO_ITMode_RiseEdge);
+        GPIOB_ClearITFlagBit(EC11_ALL_MASK);
+        if (((R32_PB_PIN ^ port) & EC11_ALL_MASK) == 0u) return true;
+    }
+    return false;
+}
+
 static void arm_ec11_wakeup_irqs(void)
 {
     uint32_t irq_status;
     SYS_DisableAllIrq(&irq_status);
-
-    uint32_t port = R32_PB_PIN;
-    GPIOB_ITModeCfg(EC11_A_MASK,   (port & EC11_A_MASK)   ? GPIO_ITMode_FallEdge : GPIO_ITMode_RiseEdge);
-    GPIOB_ITModeCfg(EC11_B_MASK,   (port & EC11_B_MASK)   ? GPIO_ITMode_FallEdge : GPIO_ITMode_RiseEdge);
-    GPIOB_ITModeCfg(EC11_KEY_MASK, (port & EC11_KEY_MASK) ? GPIO_ITMode_FallEdge : GPIO_ITMode_RiseEdge);
-    GPIOB_ClearITFlagBit(EC11_ALL_MASK);
-
+    (void)arm_ec11_wakeup_irqs_locked();
     SYS_RecoverIrq(irq_status);
 }
 
@@ -172,6 +181,10 @@ static uint16_t knob_tmos_process_event(uint8_t task_id, uint16_t events)
         return (uint16_t)(events ^ KNOB_EVT_KEEP_AWAKE);
     }
 
+    if (events & KNOB_EVT_GPIO_WAKE) {
+        return (uint16_t)(events ^ KNOB_EVT_GPIO_WAKE);
+    }
+
     return 0;
 }
 
@@ -192,18 +205,27 @@ void GPIOB_IRQHandler(void)
             s_ab_head = next;
         }
 
-        // 实时切换为当前电平的相反边沿（高电平->下降沿，低电平->上升沿）
-        if (port & EC11_A_MASK)   R32_PB_CLR |= EC11_A_MASK;
-        else                      R32_PB_OUT |= EC11_A_MASK;
+        // 实时切换为当前电平的相反边沿（高电平->下降沿，低电平->上升沿），并复读防弹跳锁死
+        for (int retry = 0; retry < 4; retry++) {
+            if (port & EC11_A_MASK)   R32_PB_CLR |= EC11_A_MASK;
+            else                      R32_PB_OUT |= EC11_A_MASK;
 
-        if (port & EC11_B_MASK)   R32_PB_CLR |= EC11_B_MASK;
-        else                      R32_PB_OUT |= EC11_B_MASK;
+            if (port & EC11_B_MASK)   R32_PB_CLR |= EC11_B_MASK;
+            else                      R32_PB_OUT |= EC11_B_MASK;
 
-        if (port & EC11_KEY_MASK) R32_PB_CLR |= EC11_KEY_MASK;
-        else                      R32_PB_OUT |= EC11_KEY_MASK;
+            if (port & EC11_KEY_MASK) R32_PB_CLR |= EC11_KEY_MASK;
+            else                      R32_PB_OUT |= EC11_KEY_MASK;
 
-        R16_PB_INT_IF = (uint16_t)(flags & EC11_ALL_MASK);
+            R16_PB_INT_IF = (uint16_t)(flags & EC11_ALL_MASK);
+            uint32_t check = R32_PB_PIN;
+            if (((check ^ port) & EC11_ALL_MASK) == 0u) break;
+            port = check;
+        }
         s_gpio_woke = 1u;
+        if (!s_awake && s_knob_task_id != INVALID_TASK_ID) {
+            // 仅在休眠切入/等待态置位 TMOS 事件阻断误睡；运行期无 Flash 擦写
+            tmos_set_event(s_knob_task_id, KNOB_EVT_GPIO_WAKE);
+        }
     }
 }
 
@@ -214,8 +236,12 @@ void hal_ch592_init(void)
 #endif
     SetSysClock(CLK_SOURCE_PLL_60MHz);
 
-    // 默认全部未使用引脚上拉输入，避免休眠浮空漏电
+    // 默认全部未使用引脚上拉输入，避免休眠浮空漏电；外部 32k 晶振 (PA10/PA11) 不得开上拉
+#if defined(CLK_OSC32K) && (CLK_OSC32K == 0)
+    GPIOA_ModeCfg(GPIO_Pin_All & ~(GPIO_Pin_10 | GPIO_Pin_11), GPIO_ModeIN_PU);
+#else
     GPIOA_ModeCfg(GPIO_Pin_All, GPIO_ModeIN_PU);
+#endif
     GPIOB_ModeCfg(GPIO_Pin_All, GPIO_ModeIN_PU);
 
 #if defined(DEBUG) && (DEBUG == Debug_UART1)
@@ -259,6 +285,11 @@ void hal_ch592_init(void)
     for (uint32_t guard = 0; !s_gap_started && guard < 200000u; guard++) {
         TMOS_SystemProcess();
     }
+#if defined(DEBUG)
+    if (!s_gap_started) {
+        PRINT("WARN: GAP broadcaster init timeout\n");
+    }
+#endif
 
     // 配置 EC11 三引脚：PB14=A, PB15=B, PB13=BUTTON
     // A/B 外部已有上拉电阻时用浮空输入防叠加漏电；
@@ -420,29 +451,29 @@ void hal_ch592_enter_sleep(void)
 #if defined(HAL_SLEEP) && (HAL_SLEEP == TRUE)
     if (!hal_ch592_can_sleep()) return;
 
-    // 睡前重校准相反边沿极性并清标志，避免静止态漏电或边沿错配
+    // 先停 2ms 保活定时，再在同一关中断临界区内复检缓冲、配置相反边沿并清标志，避免窗内擦除边沿
+    tmos_stop_task(s_knob_task_id, KNOB_EVT_KEEP_AWAKE);
+
     uint32_t irq_status;
     SYS_DisableAllIrq(&irq_status);
-    if (s_ab_head != s_ab_tail || read_btn_raw()) {
+    if (s_ab_head != s_ab_tail || read_btn_raw() || !arm_ec11_wakeup_irqs_locked()) {
         SYS_RecoverIrq(irq_status);
+        tmos_start_task(s_knob_task_id, KNOB_EVT_KEEP_AWAKE, KNOB_KEEP_AWAKE_TICKS);
         return;
     }
     s_gpio_woke = 0u;
-    SYS_RecoverIrq(irq_status);
-
-    arm_ec11_wakeup_irqs();
-
-    // 停止 2ms 保活定时，放行 TMOS 自动调用 CH59x_LowPower() 进入 ~1.5uA Sleep
     s_awake = false;
-    tmos_stop_task(s_knob_task_id, KNOB_EVT_KEEP_AWAKE);
+    SYS_RecoverIrq(irq_status);
 
     while (!s_gpio_woke && (s_ab_head == s_ab_tail) && !read_btn_raw()) {
         TMOS_SystemProcess();
     }
 
     // 已被 EC11 边沿唤醒：恢复活跃态保活定时，回到主循环消费事件
-    s_gpio_woke = 0u;
+    SYS_DisableAllIrq(&irq_status);
     s_awake = true;
+    s_gpio_woke = 0u;
+    SYS_RecoverIrq(irq_status);
     tmos_start_task(s_knob_task_id, KNOB_EVT_KEEP_AWAKE, KNOB_KEEP_AWAKE_TICKS);
 #else
     TMOS_SystemProcess();

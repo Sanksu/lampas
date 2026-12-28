@@ -36,7 +36,7 @@ void knob_logic_on_step(knob_logic_t *k, int8_t delta, int64_t now_ms)
 
     if (k->btn_pressed) {
         k->btn_rotated = true;
-        if (k->press_rot_accum == 0) k->rot_window_start_ms = now_ms;
+        if (k->press_rot_accum == 0) k->press_rot_window_ms = now_ms;
         k->press_rot_accum += delta;
     } else {
         if (k->rot_accum == 0) k->rot_window_start_ms = now_ms;
@@ -117,8 +117,8 @@ bool knob_logic_tick(knob_logic_t *k, int64_t now_ms, knob_action_t *out)
         }
     }
 
-    // 2) 45ms 聚合窗口到期：优先发出按住旋转，再发普通旋转
-    if (k->press_rot_accum != 0 && (now_ms - k->rot_window_start_ms) >= KNOB_ROT_WINDOW_MS) {
+    // 2) 45ms 聚合窗口到期：优先发出按住旋转，再发普通旋转（各自独立计时）
+    if (k->press_rot_accum != 0 && (now_ms - k->press_rot_window_ms) >= KNOB_ROT_WINDOW_MS) {
         out->cmd = BLE_REMOTE_CMD_PRESS_ROTATE;
         out->arg = clamp_delta(k->press_rot_accum);
         k->press_rot_accum = 0;

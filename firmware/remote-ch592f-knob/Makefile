@@ -96,8 +96,10 @@ ifeq ($(wildcard $(EVT_LIB)/libCH59xBLE.a),)
 	$(error 未找到 $(EVT_LIB)/libCH59xBLE.a，请检查 EVT 路径是否指向 CH592EVT/EXAM)
 endif
 
+PYTHON ?= python3
+
 $(BUILD):
-	python -c "import os; os.makedirs('$(BUILD)', exist_ok=True)"
+	$(PYTHON) -c "import os; os.makedirs('$(BUILD)', exist_ok=True)"
 
 -include $(OBJS:.o=.d)
 
@@ -130,4 +132,4 @@ $(BUILD)/$(TARGET).bin: $(BUILD)/$(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
 
 clean:
-	python -c "import shutil; shutil.rmtree('$(BUILD)', ignore_errors=True)"
+	$(PYTHON) -c "import shutil; shutil.rmtree('$(BUILD)', ignore_errors=True)"

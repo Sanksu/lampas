@@ -34,9 +34,21 @@ static void send_knob_action(const knob_action_t *act)
     hal_ch592_led_pulse(led_ms);
 }
 
+#define KNOB_IMPORTANT_GUARD_MS  160   // 离散按键广播独占保护窗，防止被旋转包覆盖
+#define KNOB_PAIR_GUARD_MS       1000  // 配对广播独占保护窗（与 1000ms 配对突发时长一致）
+
+static int64_t guard_ms_for(uint8_t cmd)
+{
+    return (cmd == BLE_REMOTE_CMD_PAIR) ? KNOB_PAIR_GUARD_MS : KNOB_IMPORTANT_GUARD_MS;
+}
+
 KNOB_HIGH_CODE
 static void knob_main_loop(knob_logic_t *knob)
 {
+    int64_t guard_until_ms = 0;
+    bool has_deferred = false;
+    knob_action_t deferred_act = {0};
+
     while (1) {
         hal_ch592_poll();
 
@@ -51,16 +63,35 @@ static void knob_main_loop(knob_logic_t *knob)
         knob_logic_on_ab(knob, hal_ch592_read_ab(), now);
 
         if (knob_logic_on_btn(knob, hal_ch592_read_btn(), now, &act)) {
+            has_deferred = false;   // 按键关键事件优先，丢弃过期旋转尾包
             send_knob_action(&act);
+            guard_until_ms = now + guard_ms_for(act.cmd);
         }
 
-        // 2) 推进 45ms 旋转聚合与 5s 超长按配对
+        // 2) 推进 45ms 旋转聚合与 5s 超长按配对（保护窗内暂存并累加旋转步数，配对/关键事件不被覆写）
         if (knob_logic_tick(knob, now, &act)) {
-            send_knob_action(&act);
+            bool is_rot = (act.cmd == BLE_REMOTE_CMD_ROTATE || act.cmd == BLE_REMOTE_CMD_PRESS_ROTATE);
+            if (!is_rot || now >= guard_until_ms) {
+                has_deferred = false;
+                send_knob_action(&act);
+                if (!is_rot) guard_until_ms = now + guard_ms_for(act.cmd);
+            } else if (has_deferred && deferred_act.cmd == act.cmd) {
+                int sum = (int)deferred_act.arg + (int)act.arg;
+                if (sum >  KNOB_MAX_DELTA) sum =  KNOB_MAX_DELTA;
+                if (sum < -KNOB_MAX_DELTA) sum = -KNOB_MAX_DELTA;
+                deferred_act.arg = (int8_t)sum;
+            } else {
+                deferred_act = act;
+                has_deferred = true;
+            }
+        }
+        if (has_deferred && now >= guard_until_ms) {
+            has_deferred = false;
+            send_knob_action(&deferred_act);
         }
 
         // 3) 状态机与 BLE/LED 均空闲满 200ms -> 挂相反边沿中断并进入 Sleep (~1.5 uA)
-        if (knob_logic_can_sleep(knob, now) && hal_ch592_can_sleep()) {
+        if (!has_deferred && knob_logic_can_sleep(knob, now) && hal_ch592_can_sleep()) {
             hal_ch592_enter_sleep();
         }
     }
