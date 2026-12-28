@@ -91,7 +91,7 @@ static bool write_to_nvs_locked(void)
         return false;
     }
     bool ok = (nvs_set_blob(h, NVS_KEY, buf, sizeof(buf)) == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (ok) ESP_LOGI(TAG, "state persisted");
     else    ESP_LOGW(TAG, "state persist failed");
@@ -170,7 +170,10 @@ bool app_state_set_pct(int idx, int pct)
 
     bool changed = false;
     lock();
-    if (s_st.lamp[idx].pct != (uint8_t)pct) {
+    bool need_update = (s_st.lamp[idx].pct != (uint8_t)pct)
+                    || (pct > 0 && (!s_st.master || !s_st.lamp[idx].on))
+                    || (pct == 0 && s_st.lamp[idx].on);
+    if (need_update) {
         s_st.lamp[idx].pct = (uint8_t)pct;
         if (pct > 0) {
             bool was_off = !s_st.master;
@@ -262,6 +265,16 @@ bool app_state_set_on(int idx, bool on)
             // 恢复关前亮度；若记忆为 0 则给 50
             if (s_st.lamp[idx].prev_pct == 0) s_st.lamp[idx].prev_pct = 50;
             s_st.lamp[idx].pct = s_st.lamp[idx].prev_pct;
+        } else {
+            // 所有通道均已熄灭时同步关闭总开关（保留各路 pct），防止全端残留 ON
+            bool any_lit = false;
+            for (int i = 0; i < LAMP_COUNT; i++) {
+                if (s_st.lamp[i].on && s_st.lamp[i].pct > 0) { any_lit = true; break; }
+            }
+            if (!any_lit && s_st.master) {
+                s_st.master = false;
+                for (int i = 0; i < LAMP_COUNT; i++) s_st.lamp[i].on = false;
+            }
         }
         mark_changed();
         changed = true;
@@ -413,14 +426,14 @@ app_boot_mode_t app_state_get_boot_mode(void)
 
 bool app_state_set_boot_mode(app_boot_mode_t mode)
 {
-    if (mode > BOOT_ALL_OFF) mode = BOOT_RESTORE;
+    if ((int)mode < (int)BOOT_RESTORE || (int)mode > (int)BOOT_ALL_OFF) mode = BOOT_RESTORE;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         ESP_LOGW(TAG, "boot mode nvs_open failed");
         return false;
     }
     bool ok = (nvs_set_u8(h, NVS_KEY_BOOT, (uint8_t)mode) == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (ok) ESP_LOGI(TAG, "boot mode set to %d", (int)mode);
     else    ESP_LOGW(TAG, "boot mode save failed");
@@ -445,7 +458,7 @@ bool app_state_set_lamp_swap(bool swap)
         return false;
     }
     bool ok = (nvs_set_u8(h, NVS_KEY_SWAP, swap ? 1 : 0) == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (!ok) {
         ESP_LOGW(TAG, "lamp swap save failed");
@@ -475,7 +488,7 @@ bool app_state_set_oled_flip(bool flip)
         return false;
     }
     bool ok = (nvs_set_u8(h, NVS_KEY_OLED_FLIP, flip ? 1 : 0) == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (!ok) {
         ESP_LOGW(TAG, "oled flip save failed");
@@ -506,7 +519,7 @@ bool app_state_set_boot_style(uint8_t style)
         return false;
     }
     bool ok = (nvs_set_u8(h, NVS_KEY_BOOT_STYLE, style) == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (!ok) {
         ESP_LOGW(TAG, "boot style save failed");
@@ -539,7 +552,7 @@ bool app_state_set_oled_sleep_sec(uint16_t sec)
         return false;
     }
     bool ok = (nvs_set_blob(h, NVS_KEY_OLED_SLEEP, &sec, sizeof(sec)) == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (!ok) {
         ESP_LOGW(TAG, "oled sleep save failed");
@@ -619,7 +632,7 @@ bool app_state_set_presets(const app_preset_t *items, int count)
         return false;
     }
     bool ok = (nvs_set_blob(h, NVS_KEY_PRESETS, &blob, sizeof(blob)) == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (ok) ESP_LOGI(TAG, "presets saved (%d)", count);
     else    ESP_LOGW(TAG, "presets save failed");
@@ -697,7 +710,7 @@ bool app_state_set_remote_ids(const uint32_t *ids, int count)
     if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
 
     bool ok = (e == ESP_OK && e2 == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (ok) ESP_LOGI(TAG, "remote_ids saved (%d)", n);
     else    ESP_LOGW(TAG, "remote_ids save failed");
@@ -765,7 +778,7 @@ bool app_state_set_remote_cfg(const app_remote_cfg_t *cfg)
         return false;
     }
     bool ok = (nvs_set_blob(h, NVS_KEY_REMOTE_CFG, cfg, sizeof(*cfg)) == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (ok) ESP_LOGI(TAG, "remote_cfg saved (flat=%u tilt=%u flick=%u btn=%u dbl=%u flip=%u edge=%u)",
                      cfg->flat_rot, cfg->tilt_rot, cfg->edge_flick,
@@ -824,7 +837,7 @@ bool app_state_set_device_name(const char *name)
     else e = nvs_erase_key(h, NVS_KEY_DEVNAME);   // 空 → 恢复默认
     if (e == ESP_ERR_NVS_NOT_FOUND) e = ESP_OK;
     bool ok = (e == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (ok) ESP_LOGI(TAG, "device name set: %s", (name && name[0]) ? name : DEV_NAME_DEFAULT);
     return ok;

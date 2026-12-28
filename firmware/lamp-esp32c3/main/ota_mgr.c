@@ -5,6 +5,7 @@
 #include "ui_task.h"
 
 #include "esp_app_desc.h"
+#include "esp_app_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -12,8 +13,21 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+
+// 锁定 ota_validate.c 的硬编码字节偏移与当前 ESP-IDF 镜像头结构一致
+_Static_assert(offsetof(esp_image_header_t, magic) == 0u, "esp_image_header_t.magic offset changed");
+_Static_assert(offsetof(esp_image_header_t, chip_id) == 12u, "esp_image_header_t.chip_id offset changed");
+_Static_assert(sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) == 32u,
+               "ESP image descriptor base offset changed");
+_Static_assert(offsetof(esp_app_desc_t, magic_word) == 0u, "esp_app_desc_t.magic_word offset changed");
+_Static_assert(offsetof(esp_app_desc_t, version) == 16u, "esp_app_desc_t.version offset changed");
+_Static_assert(offsetof(esp_app_desc_t, project_name) == 48u, "esp_app_desc_t.project_name offset changed");
+_Static_assert(sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t) == OTA_IMAGE_HEADER_SIZE,
+               "OTA_IMAGE_HEADER_SIZE mismatch");
 
 static const char *TAG = "ota";
 
@@ -33,6 +47,15 @@ static void set_err(char *buf, size_t sz, const char *msg)
 {
     if (!buf || sz == 0) return;
     snprintf(buf, sz, "%s", msg ? msg : "ota error");
+}
+
+static void set_err_fmt(char *buf, size_t sz, const char *fmt, ...)
+{
+    if (!buf || sz == 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sz, fmt, ap);
+    va_end(ap);
 }
 
 static void copy_str(char *dst, size_t dst_sz, const char *src)
@@ -125,8 +148,8 @@ esp_err_t ota_mgr_begin(size_t total_size, char *err_buf, size_t err_sz)
         return ESP_ERR_INVALID_SIZE;
     }
     if (total_size > part->size) {
-        snprintf(err_buf, err_sz, "firmware too large (%u > %lu)",
-                 (unsigned)total_size, (unsigned long)part->size);
+        set_err_fmt(err_buf, err_sz, "firmware too large (%u > %lu)",
+                    (unsigned)total_size, (unsigned long)part->size);
         return ESP_ERR_INVALID_SIZE;
     }
 
@@ -167,16 +190,16 @@ static esp_err_t start_flash_with_validated_header(char *err_buf, size_t err_sz)
     // OTA_WITH_SEQUENTIAL_WRITES：逐 4KB 扇区随写随擦，避免一次性擦除 1.9MB 阻塞看门狗/TCP
     esp_err_t err = esp_ota_begin(s_part, OTA_WITH_SEQUENTIAL_WRITES, &s_handle);
     if (err != ESP_OK) {
-        snprintf(err_buf, err_sz, "esp_ota_begin failed: %s", esp_err_to_name(err));
-        ESP_LOGE(TAG, "%s", err_buf);
+        set_err_fmt(err_buf, err_sz, "esp_ota_begin failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
         return err;
     }
     s_ota_started = true;
 
     err = esp_ota_write(s_handle, s_hdr_buf, s_hdr_len);
     if (err != ESP_OK) {
-        snprintf(err_buf, err_sz, "esp_ota_write(hdr) failed: %s", esp_err_to_name(err));
-        ESP_LOGE(TAG, "%s", err_buf);
+        set_err_fmt(err_buf, err_sz, "esp_ota_write(hdr) failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "esp_ota_write(hdr) failed: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -192,7 +215,7 @@ esp_err_t ota_mgr_write(const uint8_t *data, size_t len, char *err_buf, size_t e
     }
     if (!data || len == 0) return ESP_OK;
 
-    if (s_written + len > s_total_size) {
+    if (len > s_total_size - s_written) {
         set_err(err_buf, err_sz, "received bytes exceed content length");
         return ESP_ERR_INVALID_SIZE;
     }
@@ -217,8 +240,8 @@ esp_err_t ota_mgr_write(const uint8_t *data, size_t len, char *err_buf, size_t e
     if (rem > 0 && s_ota_started) {
         esp_err_t err = esp_ota_write(s_handle, p, rem);
         if (err != ESP_OK) {
-            snprintf(err_buf, err_sz, "esp_ota_write failed: %s", esp_err_to_name(err));
-            ESP_LOGE(TAG, "%s", err_buf);
+            set_err_fmt(err_buf, err_sz, "esp_ota_write failed: %s", esp_err_to_name(err));
+            ESP_LOGE(TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
             return err;
         }
     }
@@ -245,15 +268,15 @@ esp_err_t ota_mgr_finish(char *err_buf, size_t err_sz)
     s_ota_started = false;
     s_handle = 0;
     if (err != ESP_OK) {
-        snprintf(err_buf, err_sz, "image validation failed: %s", esp_err_to_name(err));
-        ESP_LOGE(TAG, "%s", err_buf);
+        set_err_fmt(err_buf, err_sz, "image validation failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "image validation failed: %s", esp_err_to_name(err));
         return err;
     }
 
     err = esp_ota_set_boot_partition(s_part);
     if (err != ESP_OK) {
-        snprintf(err_buf, err_sz, "set boot partition failed: %s", esp_err_to_name(err));
-        ESP_LOGE(TAG, "%s", err_buf);
+        set_err_fmt(err_buf, err_sz, "set boot partition failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "set boot partition failed: %s", esp_err_to_name(err));
         return err;
     }
 

@@ -63,13 +63,21 @@ static const char *const k_probe_paths[] = {
 
 static esp_err_t probe_redirect(httpd_req_t *req)
 {
-    if (s_ap_ip[0] == 0) {
+    if (!wifi_mgr_ap_enabled()) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
+    }
+    char ap_ip[sizeof(s_ap_ip)];
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strncpy(ap_ip, s_ap_ip, sizeof(ap_ip) - 1);
+    ap_ip[sizeof(ap_ip) - 1] = '\0';
+    xSemaphoreGive(s_lock);
+    if (ap_ip[0] == 0) {
         // 只有热点开着客户端才连得上，走到这里说明 AP 启动时没读到 IP
         ESP_LOGE(TAG, "AP IP unknown, cannot redirect");
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no AP IP");
     }
     char loc[32];
-    snprintf(loc, sizeof(loc), "http://%s/", s_ap_ip);
+    snprintf(loc, sizeof(loc), "http://%s/", ap_ip);
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", loc);
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");   // 别让系统缓存 302，配完网还弹配网页
@@ -190,7 +198,8 @@ static bool dns_task_start(void)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(DNS_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    // 仅绑定热点 IP，避免 APSTA 模式下劫持 STA 局域网侧的 UDP 53 查询
+    memcpy(&addr.sin_addr.s_addr, s_ap_ip_bytes, sizeof(s_ap_ip_bytes));
     if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         ESP_LOGE(TAG, "dns bind udp/%d failed: errno %d", DNS_PORT, errno);
         close(sock);
@@ -248,6 +257,8 @@ static void ap_stop(void)
 {
     if (!s_active) return;
     dns_task_stop();
+    s_ap_ip[0] = '\0';
+    memset(s_ap_ip_bytes, 0, sizeof(s_ap_ip_bytes));
     s_active = false;
 }
 

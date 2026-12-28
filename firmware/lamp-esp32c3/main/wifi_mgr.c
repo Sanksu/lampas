@@ -10,6 +10,7 @@
 #include "nvs.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include <string.h>
@@ -34,10 +35,42 @@ _Static_assert(sizeof(CONFIG_LAMP_AP_PASSWORD) <= 64,
                "CONFIG_LAMP_AP_PASSWORD must be at most 63 chars "
                "(WiFi driver password field is 64 bytes, strncpy needs room for NUL)");
 
+static SemaphoreHandle_t s_mode_lock = NULL;
+static SemaphoreHandle_t s_ap_ssid_lock = NULL;
 static char s_ap_ssid[33];
 static volatile bool s_sta_connected = false;
 static esp_netif_t *s_netif_sta;
 static esp_netif_t *s_netif_ap;
+
+// 锁顺序固定：s_mode_lock -> s_ap_ssid_lock（禁止反向加锁）
+static void mode_lock(void)      { if (s_mode_lock) xSemaphoreTake(s_mode_lock, portMAX_DELAY); }
+static void mode_unlock(void)    { if (s_mode_lock) xSemaphoreGive(s_mode_lock); }
+static void ap_ssid_lock(void)   { if (s_ap_ssid_lock) xSemaphoreTake(s_ap_ssid_lock, portMAX_DELAY); }
+static void ap_ssid_unlock(void) { if (s_ap_ssid_lock) xSemaphoreGive(s_ap_ssid_lock); }
+
+void wifi_mgr_get_ap_ssid(char *buf, size_t len)
+{
+    if (!buf || len == 0) return;
+    ap_ssid_lock();
+    strncpy(buf, s_ap_ssid, len - 1);
+    buf[len - 1] = '\0';
+    ap_ssid_unlock();
+}
+
+// 向驱动下发当前 s_ap_ssid 对应的 AP 配置（需在已启用 AP 的模式下调用）
+static esp_err_t apply_ap_config(void)
+{
+    char ssid[33];
+    wifi_mgr_get_ap_ssid(ssid, sizeof(ssid));
+    wifi_config_t apcfg = {0};
+    strncpy((char *)apcfg.ap.ssid, ssid, sizeof(apcfg.ap.ssid));
+    apcfg.ap.ssid_len = strlen(ssid);
+    strncpy((char *)apcfg.ap.password, AP_PASS, sizeof(apcfg.ap.password));
+    apcfg.ap.channel = 6;
+    apcfg.ap.max_connection = 4;
+    apcfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    return esp_wifi_set_config(WIFI_IF_AP, &apcfg);
+}
 
 // 重连退避
 static volatile bool s_sta_want_connect = false;
@@ -50,9 +83,19 @@ static volatile bool s_unprovisioned = true; // 未配网（无 STA SSID）；in
 // （否则每次保存配置都会凭空 +1，与"连续失败 8 次重开 AP"的语义不符）。
 static volatile bool s_disconnect_expected = false;
 
+static bool s_ap_timer_armed = false;
+static int64_t s_ap_timer_due_us = 0;
+static bool s_reopen_timer_armed = false;
+static int64_t s_reopen_timer_due_us = 0;
+static bool s_temp_timer_armed = false;
+static int64_t s_temp_timer_due_us = 0;
+
 static void retry_timer_cb(void *arg)
 {
-    if (s_sta_want_connect) esp_wifi_connect();
+    mode_lock();
+    bool want = s_sta_want_connect;
+    mode_unlock();
+    if (want) esp_wifi_connect();
 }
 
 static esp_timer_handle_t s_ap_timer = NULL;
@@ -66,12 +109,20 @@ void wifi_mgr_set_ap_close_defer_cb(wifi_defer_cb_t cb)
 // 延迟关闭 AP 的定时器回调：避免在 WiFi 事件回调中直接改模式（已知易死锁）
 static void disable_ap_timer_cb(void *arg)
 {
-    if (!s_ap_enabled) return;
-    if (s_ap_close_defer_cb && s_ap_close_defer_cb()) {
-        // 开屏动画进行中：顺延 300ms 再关闭 AP，避免单核 Wi-Fi 驱动抢占造成动画卡顿
-        if (s_ap_timer) esp_timer_start_once(s_ap_timer, 300ULL * 1000);
+    mode_lock();
+    int64_t now = esp_timer_get_time();
+    if (!s_ap_timer_armed || !s_ap_enabled || now < s_ap_timer_due_us - 1000) {
+        mode_unlock();
         return;
     }
+    if (s_ap_close_defer_cb && s_ap_close_defer_cb()) {
+        // 开屏动画进行中：顺延 300ms 再关闭 AP，避免单核 Wi-Fi 驱动抢占造成动画卡顿
+        s_ap_timer_due_us = now + 300LL * 1000;
+        if (s_ap_timer) esp_timer_start_once(s_ap_timer, 300ULL * 1000);
+        mode_unlock();
+        return;
+    }
+    s_ap_timer_armed = false;
     esp_err_t e = esp_wifi_set_mode(WIFI_MODE_STA);
     if (e == ESP_OK) {
         s_ap_enabled = false;
@@ -79,19 +130,29 @@ static void disable_ap_timer_cb(void *arg)
     } else {
         ESP_LOGW(TAG, "disable AP failed: %s", esp_err_to_name(e));
     }
+    mode_unlock();
 }
 
 // 重开 AP 的定时器回调（STA 重连多次失败后恢复热点，避免彻底失联需断电）
 static void reopen_ap_timer_cb(void *arg)
 {
-    if (s_ap_enabled) return;
+    mode_lock();
+    int64_t now = esp_timer_get_time();
+    if (!s_reopen_timer_armed || s_ap_enabled || now < s_reopen_timer_due_us - 1000) {
+        mode_unlock();
+        return;
+    }
+    s_reopen_timer_armed = false;
     esp_err_t e = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (e == ESP_OK) {
+        esp_err_t ce = apply_ap_config();
+        if (ce != ESP_OK) ESP_LOGW(TAG, "reopen AP apply config failed: %s", esp_err_to_name(ce));
         s_ap_enabled = true;
         ESP_LOGI(TAG, "AP reopened (STA failing)");
     } else {
         ESP_LOGW(TAG, "reopen AP failed: %s", esp_err_to_name(e));
     }
+    mode_unlock();
 }
 static esp_timer_handle_t s_ap_reopen_timer = NULL;
 #define WIFI_AP_REOPEN_AFTER_FAILS  8       // STA 连续失败多少次后重开 AP
@@ -110,7 +171,13 @@ static esp_timer_handle_t s_temp_ap_timer = NULL;
 // 临时热点定时器：与重开热点定时器同一做法，回调里只改 WiFi 模式。
 static void temp_ap_timer_cb(void *arg)
 {
-    if (!s_ap_enabled) return;
+    mode_lock();
+    int64_t now = esp_timer_get_time();
+    if (!s_temp_timer_armed || !s_ap_enabled || now < s_temp_timer_due_us - 1000) {
+        mode_unlock();
+        return;
+    }
+    s_temp_timer_armed = false;
     esp_err_t e = esp_wifi_set_mode(WIFI_MODE_STA);
     if (e == ESP_OK) {
         s_ap_enabled = false;
@@ -118,6 +185,7 @@ static void temp_ap_timer_cb(void *arg)
     } else {
         ESP_LOGW(TAG, "close temp AP failed: %s", esp_err_to_name(e));
     }
+    mode_unlock();
 }
 
 // ---------- 事件处理 ----------
@@ -127,10 +195,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         switch (id) {
         case WIFI_EVENT_STA_START:
             break;
-        case WIFI_EVENT_STA_DISCONNECTED:
+        case WIFI_EVENT_STA_DISCONNECTED: {
+            mode_lock();
             s_sta_connected = false;
             // 撤销「拿到 IP 后 1.5s 关热点」：这 1.5s 内掉线的话热点不该照常关掉，
             // 否则要等连续失败 8 次才重开，期间设备彻底失联。
+            s_ap_timer_armed = false;
+            s_ap_timer_due_us = 0;
             if (s_ap_timer) esp_timer_stop(s_ap_timer);
             // 主动断开（保存配置/清除配网触发）：只跳过"累计失败次数/重开热点"的判断，
             // 重连照常进行。
@@ -152,12 +223,19 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
                 // 主动断开不计入失败次数；真实掉线才累计，到阈值且 AP 已关 → 重开 AP
                 if (!expected && ++s_fail_count >= WIFI_AP_REOPEN_AFTER_FAILS && !s_ap_enabled) {
                     ESP_LOGW(TAG, "STA failed %d times, reopening AP", s_fail_count);
-                    if (s_ap_reopen_timer) { esp_timer_stop(s_ap_reopen_timer); esp_timer_start_once(s_ap_reopen_timer, 500 * 1000); }
+                    if (s_ap_reopen_timer) {
+                        esp_timer_stop(s_ap_reopen_timer);
+                        s_reopen_timer_armed = true;
+                        s_reopen_timer_due_us = esp_timer_get_time() + 500LL * 1000;
+                        esp_timer_start_once(s_ap_reopen_timer, 500 * 1000);
+                    }
                 }
             } else {
                 ESP_LOGW(TAG, "STA disconnected (no reconnect requested)");
             }
+            mode_unlock();
             break;
+        }
         case WIFI_EVENT_AP_STACONNECTED:
             ESP_LOGI(TAG, "client joined AP");
             break;
@@ -166,6 +244,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
+        mode_lock();
         s_sta_connected = true;
         s_retry_delay_ms = 0;   // 连上后退避清零，下次掉线从 1s 起重新计
         s_fail_count = 0;       // 连续失败计数清零
@@ -178,8 +257,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         // 不在事件回调里直接改模式（易死锁），用一次性定时器延后 1.5s 执行。
         if (s_ap_enabled && s_ap_timer) {
             esp_timer_stop(s_ap_timer);
+            s_ap_timer_armed = true;
+            s_ap_timer_due_us = esp_timer_get_time() + 1500LL * 1000;
             esp_timer_start_once(s_ap_timer, 1500 * 1000);
         }
+        mode_unlock();
     }
 }
 
@@ -235,7 +317,7 @@ bool wifi_mgr_set_cfg(const wifi_cfg_t *cfg)
     ok &= (nvs_set_str(h, "nm",  cfg->netmask) == ESP_OK);
     ok &= (nvs_set_u8(h, "stat", cfg->use_static ? 1 : 0) == ESP_OK);
     ok &= (nvs_set_u8(h, "offline", cfg->offline ? 1 : 0) == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (!ok) {
         ESP_LOGE(TAG, "netcfg NVS write failed");
@@ -243,10 +325,15 @@ bool wifi_mgr_set_cfg(const wifi_cfg_t *cfg)
     }
     ESP_LOGI(TAG, "netcfg saved, reconnecting STA...");
 
+    mode_lock();
     s_offline = cfg->offline;
-    // 配置已保存，临时热点的配网使命结束：无论下面转常开还是关热点都先停掉定时器
+    // 配置已保存，取消临时热点 / 关热点 / 失败 8 次重开热点定时器
+    s_temp_timer_armed = false; s_temp_timer_due_us = 0;
+    s_ap_timer_armed = false;   s_ap_timer_due_us = 0;
+    s_reopen_timer_armed = false; s_reopen_timer_due_us = 0;
     if (s_temp_ap_timer) esp_timer_stop(s_temp_ap_timer);
-    if (s_ap_timer) esp_timer_stop(s_ap_timer);   // 取消可能待执行的关 AP
+    if (s_ap_timer) esp_timer_stop(s_ap_timer);
+    if (s_ap_reopen_timer) esp_timer_stop(s_ap_reopen_timer);
 
     // 离线使用 + 未配网：不提供热点（此刻正通过热点访问的网页会断开，属预期）。
     // 其余情况保存配置时确保 AP 开启（此前 STA 连上后可能已关 AP，配网需要 AP 可连）。
@@ -258,15 +345,22 @@ bool wifi_mgr_set_cfg(const wifi_cfg_t *cfg)
         }
     } else if (!s_ap_enabled) {
         esp_err_t e = esp_wifi_set_mode(WIFI_MODE_APSTA);
-        if (e == ESP_OK) { s_ap_enabled = true; ESP_LOGI(TAG, "AP re-enabled for reconfig"); }
-        else ESP_LOGW(TAG, "re-enable AP failed: %s", esp_err_to_name(e));
+        if (e == ESP_OK) {
+            esp_err_t ce = apply_ap_config();
+            if (ce != ESP_OK) ESP_LOGW(TAG, "re-enable AP apply config failed: %s", esp_err_to_name(ce));
+            s_ap_enabled = true;
+            ESP_LOGI(TAG, "AP re-enabled for reconfig");
+        } else {
+            ESP_LOGW(TAG, "re-enable AP failed: %s", esp_err_to_name(e));
+        }
     }
 
     // 应用新配置
     if (cfg->sta_ssid[0]) {
         // 有 SSID：设置并连接
         wifi_config_t stacfg = {0};
-        strncpy((char *)stacfg.sta.ssid, cfg->sta_ssid, sizeof(stacfg.sta.ssid) - 1);
+        // IEEE 802.11 允许满 32 字节 SSID（不要求结尾 NUL），stacfg 已清零故可按完整 32 字节拷贝
+        memcpy(stacfg.sta.ssid, cfg->sta_ssid, strnlen(cfg->sta_ssid, sizeof(stacfg.sta.ssid)));
         strncpy((char *)stacfg.sta.password, cfg->sta_pass, sizeof(stacfg.sta.password) - 1);
         stacfg.sta.threshold.authmode = WIFI_AUTH_OPEN;  // 最弱=开放，兼容开放网络；有密码时驱动自动按 WPA2 处理
 
@@ -292,7 +386,7 @@ bool wifi_mgr_set_cfg(const wifi_cfg_t *cfg)
         }
         esp_wifi_connect();
     } else {
-        // 空 SSID：真正断开并清除驱动内 STA 配置（否则会一直连旧 WiFi）
+        // 空 SSID：真正断开并清除驱动内 STA 配置（否则会一直连旧 WiFi），并恢复 DHCP
         s_sta_want_connect = false;
         if (s_retry_timer) esp_timer_stop(s_retry_timer);
         s_sta_connected = false;
@@ -303,10 +397,17 @@ bool wifi_mgr_set_cfg(const wifi_cfg_t *cfg)
         if (esp_wifi_set_config(WIFI_IF_STA, &empty) != ESP_OK) {
             ESP_LOGW(TAG, "clear STA config failed (driver may keep old cfg)");
         }
+        if (s_netif_sta) {
+            esp_err_t de = esp_netif_dhcpc_start(s_netif_sta);
+            if (de != ESP_OK && de != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+                ESP_LOGW(TAG, "set cfg: dhcpc start failed: %s", esp_err_to_name(de));
+            }
+        }
         ESP_LOGI(TAG, "STA cleared (empty ssid)");
     }
     // 配网状态变化 → 更新缓存（呼吸灯据此判断是否提示）
     s_unprovisioned = (cfg->sta_ssid[0] == 0);
+    mode_unlock();
     return true;
 }
 
@@ -330,6 +431,9 @@ void wifi_mgr_set_boot_key_held(bool held) { s_boot_key_held = held; }
 
 void wifi_mgr_init(void)
 {
+    if (!s_mode_lock) s_mode_lock = xSemaphoreCreateMutex();
+    if (!s_ap_ssid_lock) s_ap_ssid_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK((s_mode_lock && s_ap_ssid_lock) ? ESP_OK : ESP_FAIL);
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
     char default_ssid[33];
@@ -382,52 +486,56 @@ void wifi_mgr_init(void)
     s_boot_key_held = false;
 
     // AP 配置
-    wifi_config_t apcfg = {0};
-    strncpy((char *)apcfg.ap.ssid, s_ap_ssid, sizeof(apcfg.ap.ssid));
-    apcfg.ap.ssid_len = strlen(s_ap_ssid);
-    strncpy((char *)apcfg.ap.password, AP_PASS, sizeof(apcfg.ap.password));
-    apcfg.ap.channel = 6;
-    apcfg.ap.max_connection = 4;
-    apcfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
-
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &apcfg));
+    ESP_ERROR_CHECK(apply_ap_config());
     // 离线使用且未配网：先把 AP 配置写进驱动，再切回 STA 模式后启动，
     // 这样热点从头到尾不会对外的同时，后续恢复配网也不用重新配置。
     if (offline_idle && !temp_ap) ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
-    // STA 配置（若 NVS 有）
+    // STA 配置（若 NVS 有且静态 IP 合法）
     if (cfg.use_static && cfg.static_ip[0]) {
-        esp_netif_ip_info_t ip = {0};
-        ip.ip.addr      = esp_ip4addr_aton(cfg.static_ip);
-        ip.gw.addr      = esp_ip4addr_aton(cfg.gateway);
-        ip.netmask.addr = esp_ip4addr_aton(cfg.netmask);
-        esp_netif_dhcpc_stop(s_netif_sta);
-        esp_netif_set_ip_info(s_netif_sta, &ip);
+        if (is_valid_ipv4(cfg.static_ip) &&
+            is_valid_ipv4(cfg.gateway) &&
+            is_valid_ipv4(cfg.netmask)) {
+            esp_netif_ip_info_t ip = {0};
+            ip.ip.addr      = esp_ip4addr_aton(cfg.static_ip);
+            ip.gw.addr      = esp_ip4addr_aton(cfg.gateway);
+            ip.netmask.addr = esp_ip4addr_aton(cfg.netmask);
+            esp_netif_dhcpc_stop(s_netif_sta);
+            esp_netif_set_ip_info(s_netif_sta, &ip);
+        } else {
+            ESP_LOGW(TAG, "stored static ip invalid, falling back to DHCP");
+        }
     }
     if (cfg.sta_ssid[0]) {
         wifi_config_t stacfg = {0};
-        strncpy((char *)stacfg.sta.ssid, cfg.sta_ssid, sizeof(stacfg.sta.ssid) - 1);
+        memcpy(stacfg.sta.ssid, cfg.sta_ssid, strnlen(cfg.sta_ssid, sizeof(stacfg.sta.ssid)));
         strncpy((char *)stacfg.sta.password, cfg.sta_pass, sizeof(stacfg.sta.password) - 1);
         stacfg.sta.threshold.authmode = WIFI_AUTH_OPEN;  // 最弱=开放，兼容开放网络；有密码时驱动自动按 WPA2 处理
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &stacfg));
     }
 
+    // 在启动 WiFi 驱动前先置好缓存状态，避免事件/查询看到未初始化状态
+    s_ap_enabled = !(offline_idle && !temp_ap);
+    s_unprovisioned = (cfg.sta_ssid[0] == 0);
+    s_sta_want_connect = (cfg.sta_ssid[0] != 0);
+    s_retry_delay_ms = 0;
+
     ESP_ERROR_CHECK(esp_wifi_start());
     if (cfg.sta_ssid[0]) {
         ESP_LOGI(TAG, "connecting STA to %s", cfg.sta_ssid);
-        s_sta_want_connect = true;
-        s_retry_delay_ms = 0;
         esp_wifi_connect();
     }
 
-    s_ap_enabled = !(offline_idle && !temp_ap);
     if (temp_ap) {
         // 临时配网热点：常开启动，但 5 分钟后自动关闭
+        mode_lock();
+        s_temp_timer_armed = true;
+        s_temp_timer_due_us = esp_timer_get_time() + (int64_t)WIFI_TEMP_AP_US;
         esp_timer_start_once(s_temp_ap_timer, WIFI_TEMP_AP_US);
+        mode_unlock();
         ESP_LOGI(TAG, "temporary config AP on for 5 min (knob held at boot)");
     }
-    s_unprovisioned = (cfg.sta_ssid[0] == 0);
     ESP_LOGI(TAG, "AP: %s  (WPA2)%s%s", s_ap_ssid,
              s_unprovisioned ? "  [unprovisioned]" : "",
              offline_idle ? (temp_ap ? "  [offline, temp AP]" : "  [offline, AP off]") : "");
@@ -456,17 +564,22 @@ bool wifi_mgr_clear_cfg(void)
         esp_err_t e = nvs_erase_key(h, keys[i]);
         if (e != ESP_OK && e != ESP_ERR_NVS_NOT_FOUND) ok = false;   // 不存在不算失败
     }
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (!ok) {
         ESP_LOGE(TAG, "clear cfg: nvs write failed");
         return false;
     }
 
+    mode_lock();
     // 立即生效：断开 STA、清驱动内配置、恢复 DHCP
     s_sta_want_connect = false;
+    s_ap_timer_armed = false;     s_ap_timer_due_us = 0;
+    s_reopen_timer_armed = false; s_reopen_timer_due_us = 0;
+    s_temp_timer_armed = false;   s_temp_timer_due_us = 0;
     if (s_retry_timer) esp_timer_stop(s_retry_timer);
     if (s_ap_timer) esp_timer_stop(s_ap_timer);
+    if (s_ap_reopen_timer) esp_timer_stop(s_ap_reopen_timer);
     if (s_temp_ap_timer) esp_timer_stop(s_temp_ap_timer);   // 临时配网热点随清除一起结束
     s_sta_connected = false;
     s_fail_count = 0;
@@ -495,12 +608,20 @@ bool wifi_mgr_clear_cfg(void)
             }
         }
     } else if (!s_ap_enabled) {
-        if (esp_wifi_set_mode(WIFI_MODE_APSTA) == ESP_OK) s_ap_enabled = true;
-        else ESP_LOGW(TAG, "clear cfg: reopen AP failed");
+        if (esp_wifi_set_mode(WIFI_MODE_APSTA) == ESP_OK) {
+            esp_err_t ce = apply_ap_config();
+            if (ce != ESP_OK) ESP_LOGW(TAG, "clear cfg: apply AP config failed: %s", esp_err_to_name(ce));
+            s_ap_enabled = true;
+        } else {
+            ESP_LOGW(TAG, "clear cfg: reopen AP failed");
+        }
     }
 
     s_unprovisioned = true;
-    ESP_LOGI(TAG, "netcfg cleared (AP name kept: %s)", s_ap_ssid);
+    char ap_copy[33];
+    wifi_mgr_get_ap_ssid(ap_copy, sizeof(ap_copy));
+    mode_unlock();
+    ESP_LOGI(TAG, "netcfg cleared (AP name kept: %s)", ap_copy);
     return true;
 }
 
@@ -530,27 +651,26 @@ bool wifi_mgr_set_ap_name(const char *name)
     else e = nvs_erase_key(h, "apname");
     if (e == ESP_ERR_NVS_NOT_FOUND) e = ESP_OK;
     bool ok = (e == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     if (!ok) { ESP_LOGE(TAG, "save apname failed"); return false; }
 
-    // 即时应用：重设 AP 配置（需 AP 处于开启模式才生效）
+    // 即时应用：在 s_mode_lock 下原子更新名称并按当前 AP 状态重设驱动配置
+    mode_lock();
+    ap_ssid_lock();
     strncpy(s_ap_ssid, newname, sizeof(s_ap_ssid) - 1);
     s_ap_ssid[sizeof(s_ap_ssid) - 1] = 0;
+    ap_ssid_unlock();
+    bool apply_ok = true;
     if (s_ap_enabled) {
-        wifi_config_t apcfg = {0};
-        strncpy((char *)apcfg.ap.ssid, s_ap_ssid, sizeof(apcfg.ap.ssid));
-        apcfg.ap.ssid_len = strlen(s_ap_ssid);
-        strncpy((char *)apcfg.ap.password, AP_PASS, sizeof(apcfg.ap.password));
-        apcfg.ap.channel = 6;
-        apcfg.ap.max_connection = 4;
-        apcfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
-        if (esp_wifi_set_config(WIFI_IF_AP, &apcfg) != ESP_OK) {
+        if (apply_ap_config() != ESP_OK) {
             ESP_LOGW(TAG, "apply apname failed");
-            return false;
+            apply_ok = false;
         }
     }
-    ESP_LOGI(TAG, "AP name set to: %s", s_ap_ssid);
+    mode_unlock();
+    if (!apply_ok) return false;
+    ESP_LOGI(TAG, "AP name set to: %s", newname);
     return true;
 }
 
@@ -589,10 +709,12 @@ int wifi_mgr_scan(wifi_scan_ap_t *out, int max)
         return -1;
     }
 
+    char self_ap[33];
+    wifi_mgr_get_ap_ssid(self_ap, sizeof(self_ap));
     int n = 0;
     for (int i = 0; i < ap_num && n < max; i++) {
         if (recs[i].ssid[0] == 0) continue;                       // 跳过隐藏 SSID
-        if (strncmp((const char *)recs[i].ssid, s_ap_ssid, sizeof(recs[i].ssid)) == 0) continue; // 跳过本机 AP
+        if (strncmp((const char *)recs[i].ssid, self_ap, sizeof(recs[i].ssid)) == 0) continue; // 跳过本机 AP
         strncpy(out[n].ssid, (const char *)recs[i].ssid, sizeof(out[n].ssid) - 1);
         out[n].ssid[sizeof(out[n].ssid) - 1] = 0;
         out[n].rssi = recs[i].rssi;

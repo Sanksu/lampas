@@ -2,7 +2,7 @@
 #include "ota_validate.h"
 #include <string.h>
 
-// ESP-IDF 二进制镜像固定字节偏移（经 esp_app_format.h / esp_app_desc.h 静态断言锁定）
+// ESP-IDF 二进制镜像固定字节偏移（在 ota_mgr.c 中以 _Static_assert 对齐 esp_app_format.h / esp_app_desc.h）
 #define OFF_IMG_MAGIC        0u
 #define OFF_IMG_CHIP_ID      12u
 #define OFF_DESC_BASE        32u

@@ -22,9 +22,10 @@ static const char *NVS_NS = "ha";
 
 static SemaphoreHandle_t s_lock = NULL;
 static ha_mqtt_cfg_t s_cfg;
-static esp_mqtt_client_handle_t s_client = NULL;
+static esp_mqtt_client_handle_t s_client = NULL; // 仅在 app_main（init/ha_mqtt_service）读写与销毁
 static volatile bool s_connected = false;
 static volatile bool s_state_dirty = false;
+static volatile bool s_reload_pending = false;
 static int64_t s_last_pub_us = 0;
 static char s_dev_id[20] = "lampas_0000";
 
@@ -77,7 +78,7 @@ static bool save_cfg(const ha_mqtt_cfg_t *c)
     ok &= (nvs_set_str(h, "user", c->user) == ESP_OK);
     ok &= (nvs_set_str(h, "pass", c->pass) == ESP_OK);
     ok &= (nvs_set_str(h, "prefix", c->prefix[0] ? c->prefix : "homeassistant") == ESP_OK);
-    ok &= (nvs_commit(h) == ESP_OK);
+    if (ok) ok = (nvs_commit(h) == ESP_OK);
     nvs_close(h);
     return ok;
 }
@@ -93,9 +94,9 @@ static void json_escape(const char *src, char *dst, size_t dst_sz)
     dst[j] = '\0';
 }
 
-static void publish_states_now(void)
+static void publish_states_now(esp_mqtt_client_handle_t client)
 {
-    if (!s_client || !s_connected) return;
+    if (!client || !s_connected) return;
 
     app_state_t st;
     app_state_snapshot(&st);
@@ -112,20 +113,20 @@ static void publish_states_now(void)
 
     snprintf(topic, sizeof(topic), "lampas/%s/state", s_dev_id);
     ha_mqtt_format_main_state(payload, sizeof(payload), st.master, y_eff, w_eff);
-    esp_mqtt_client_publish(s_client, topic, payload, 0, 0, 1);
+    esp_mqtt_client_publish(client, topic, payload, 0, 0, 1);
 
     snprintf(topic, sizeof(topic), "lampas/%s/y/state", s_dev_id);
     ha_mqtt_format_ch_state(payload, sizeof(payload), y_lit, st.lamp[y_idx].pct);
-    esp_mqtt_client_publish(s_client, topic, payload, 0, 0, 1);
+    esp_mqtt_client_publish(client, topic, payload, 0, 0, 1);
 
     snprintf(topic, sizeof(topic), "lampas/%s/w/state", s_dev_id);
     ha_mqtt_format_ch_state(payload, sizeof(payload), w_lit, st.lamp[w_idx].pct);
-    esp_mqtt_client_publish(s_client, topic, payload, 0, 0, 1);
+    esp_mqtt_client_publish(client, topic, payload, 0, 0, 1);
 }
 
-static void publish_discovery(void)
+static void publish_discovery(esp_mqtt_client_handle_t client)
 {
-    if (!s_client || !s_connected) return;
+    if (!client || !s_connected) return;
 
     char dev_raw[24], dev_esc[48];
     app_state_get_device_name(dev_raw, sizeof(dev_raw));
@@ -152,7 +153,7 @@ static void publish_discovery(void)
              "\"dev\":{\"ids\":[\"%s\"],\"name\":\"%s\",\"mf\":\"Lampas\",\"mdl\":\"ESP32-C3 Dual PWM\"}}",
              s_dev_id, s_dev_id, s_dev_id, s_dev_id,
              HA_MIREDS_MIN, HA_MIREDS_MAX, s_dev_id, dev_esc);
-    esp_mqtt_client_publish(s_client, topic, payload, 0, 1, 1);
+    esp_mqtt_client_publish(client, topic, payload, 0, 1, 1);
 
     // 2) Y 暖光独立通道
     snprintf(topic, sizeof(topic), "%s/light/%s/y/config", prefix, s_dev_id);
@@ -162,7 +163,7 @@ static void publish_discovery(void)
              "\"avty_t\":\"lampas/%s/avail\",\"bri\":true,\"bri_scl\":100,"
              "\"dev\":{\"ids\":[\"%s\"]}}",
              s_dev_id, s_dev_id, s_dev_id, s_dev_id, s_dev_id);
-    esp_mqtt_client_publish(s_client, topic, payload, 0, 1, 1);
+    esp_mqtt_client_publish(client, topic, payload, 0, 1, 1);
 
     // 3) W 白光独立通道
     snprintf(topic, sizeof(topic), "%s/light/%s/w/config", prefix, s_dev_id);
@@ -172,10 +173,12 @@ static void publish_discovery(void)
              "\"avty_t\":\"lampas/%s/avail\",\"bri\":true,\"bri_scl\":100,"
              "\"dev\":{\"ids\":[\"%s\"]}}",
              s_dev_id, s_dev_id, s_dev_id, s_dev_id, s_dev_id);
-    esp_mqtt_client_publish(s_client, topic, payload, 0, 1, 1);
+    esp_mqtt_client_publish(client, topic, payload, 0, 1, 1);
 }
 
-static void handle_mqtt_cmd(const char *topic, int topic_len, const char *data, int data_len)
+static void handle_mqtt_cmd(esp_mqtt_client_handle_t client,
+                            const char *topic, int topic_len,
+                            const char *data, int data_len)
 {
     char tbuf[96];
     int n = topic_len < (int)sizeof(tbuf) - 1 ? topic_len : (int)sizeof(tbuf) - 1;
@@ -193,8 +196,8 @@ static void handle_mqtt_cmd(const char *topic, int topic_len, const char *data, 
     snprintf(status_topic, sizeof(status_topic), "%s/status", prefix[0] ? prefix : "homeassistant");
     if (strcmp(tbuf, status_topic) == 0) {
         if (data_len == 6 && memcmp(data, "online", 6) == 0) {
-            publish_discovery();
-            publish_states_now();
+            publish_discovery(client);
+            publish_states_now(client);
         }
         return;
     }
@@ -222,7 +225,9 @@ static void handle_mqtt_cmd(const char *topic, int topic_len, const char *data, 
             app_state_snapshot(&st);
             uint8_t cur_bri = 0;
             uint16_t cur_mireds = HA_MIREDS_NEUTRAL;
-            ha_yw_to_bri_mireds(st.lamp[y_idx].pct, st.lamp[w_idx].pct, &cur_bri, &cur_mireds);
+            uint8_t y_eff = (st.master && st.lamp[y_idx].on) ? st.lamp[y_idx].pct : 0;
+            uint8_t w_eff = (st.master && st.lamp[w_idx].on) ? st.lamp[w_idx].pct : 0;
+            ha_yw_to_bri_mireds(y_eff, w_eff, &cur_bri, &cur_mireds);
             uint8_t bri = cmd.has_brightness ? cmd.brightness : (cur_bri ? cur_bri : 50);
             uint16_t mireds = cmd.has_color_temp ? cmd.color_temp : cur_mireds;
             uint8_t ny = 0, nw = 0;
@@ -254,22 +259,25 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
 {
     (void)arg; (void)base;
     esp_mqtt_event_handle_t ev = (esp_mqtt_event_handle_t)event_data;
+    esp_mqtt_client_handle_t client = ev ? ev->client : NULL;
 
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED: {
+        lock();
         s_connected = true;
+        unlock();
         ESP_LOGI(TAG, "connected to MQTT broker");
 
         char topic[64];
         snprintf(topic, sizeof(topic), "lampas/%s/avail", s_dev_id);
-        esp_mqtt_client_publish(s_client, topic, "online", 0, 1, 1);
+        esp_mqtt_client_publish(client, topic, "online", 0, 1, 1);
 
         snprintf(topic, sizeof(topic), "lampas/%s/set", s_dev_id);
-        esp_mqtt_client_subscribe(s_client, topic, 0);
+        esp_mqtt_client_subscribe(client, topic, 0);
         snprintf(topic, sizeof(topic), "lampas/%s/y/set", s_dev_id);
-        esp_mqtt_client_subscribe(s_client, topic, 0);
+        esp_mqtt_client_subscribe(client, topic, 0);
         snprintf(topic, sizeof(topic), "lampas/%s/w/set", s_dev_id);
-        esp_mqtt_client_subscribe(s_client, topic, 0);
+        esp_mqtt_client_subscribe(client, topic, 0);
 
         char prefix[32];
         lock();
@@ -277,21 +285,28 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
         prefix[sizeof(prefix) - 1] = '\0';
         unlock();
         snprintf(topic, sizeof(topic), "%s/status", prefix[0] ? prefix : "homeassistant");
-        esp_mqtt_client_subscribe(s_client, topic, 0);
+        esp_mqtt_client_subscribe(client, topic, 0);
 
-        publish_discovery();
-        publish_states_now();
+        // 先清 dirty 再发布，避免发布期间并发到达的 ha_mqtt_notify() 被吞掉
+        int64_t now = esp_timer_get_time();
+        lock();
         s_state_dirty = false;
-        s_last_pub_us = esp_timer_get_time();
+        s_last_pub_us = now;
+        unlock();
+        publish_discovery(client);
+        publish_states_now(client);
         break;
     }
     case MQTT_EVENT_DISCONNECTED:
+        lock();
         s_connected = false;
+        unlock();
         ESP_LOGW(TAG, "MQTT disconnected");
         break;
     case MQTT_EVENT_DATA:
-        if (ev->topic && ev->data && ev->topic_len > 0 && ev->data_len > 0) {
-            handle_mqtt_cmd(ev->topic, ev->topic_len, ev->data, ev->data_len);
+        if (client && ev->topic && ev->data && ev->topic_len > 0 && ev->data_len > 0 &&
+            ev->current_data_offset == 0 && ev->data_len == ev->total_data_len) {
+            handle_mqtt_cmd(client, ev->topic, ev->topic_len, ev->data, ev->data_len);
         }
         break;
     default:
@@ -301,12 +316,15 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
 
 static void stop_client(void)
 {
-    if (s_client) {
-        esp_mqtt_client_stop(s_client);
-        esp_mqtt_client_destroy(s_client);
-        s_client = NULL;
-    }
+    esp_mqtt_client_handle_t client = s_client;
+    s_client = NULL;
+    lock();
     s_connected = false;
+    unlock();
+    if (client) {
+        esp_mqtt_client_stop(client);
+        esp_mqtt_client_destroy(client);
+    }
 }
 
 static void start_client_from_cfg(void)
@@ -350,14 +368,30 @@ static void start_client_from_cfg(void)
         ESP_LOGE(TAG, "esp_mqtt_client_init failed");
         return;
     }
-    esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
-    esp_mqtt_client_start(s_client);
+    esp_err_t reg_err = esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+    if (reg_err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_mqtt_client_register_event failed: %s", esp_err_to_name(reg_err));
+        esp_mqtt_client_destroy(s_client);
+        s_client = NULL;
+        return;
+    }
+    esp_err_t start_err = esp_mqtt_client_start(s_client);
+    if (start_err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_mqtt_client_start failed: %s", esp_err_to_name(start_err));
+        esp_mqtt_client_destroy(s_client);
+        s_client = NULL;
+        return;
+    }
     ESP_LOGI(TAG, "HA MQTT starting -> %s (id=%s)", uri, s_dev_id);
 }
 
 void ha_mqtt_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
+    if (!s_lock) {
+        ESP_LOGE(TAG, "ha_mqtt mutex create failed, MQTT disabled");
+        return;
+    }
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(s_dev_id, sizeof(s_dev_id), "lampas_%02x%02x", mac[4], mac[5]);
@@ -375,19 +409,28 @@ void ha_mqtt_get_cfg(ha_mqtt_cfg_t *out)
 
 bool ha_mqtt_set_cfg(const ha_mqtt_cfg_t *cfg)
 {
-    if (!cfg) return false;
+    if (!cfg || !s_lock) return false;
     ha_mqtt_cfg_t next = *cfg;
     if (next.port == 0) next.port = 1883;
     if (!next.prefix[0]) strcpy(next.prefix, "homeassistant");
     if (!save_cfg(&next)) return false;
     lock();
     s_cfg = next;
+    s_state_dirty = false;
+    s_reload_pending = true;   // 交由 app_main 在 ha_mqtt_service() 中串行重建客户端，杜绝跨任务 UAF
     unlock();
-    start_client_from_cfg();
     return true;
 }
 
-bool ha_mqtt_connected(void) { return s_connected; }
+bool ha_mqtt_connected(void)
+{
+    if (!s_lock) return false;
+    lock();
+    bool conn = s_connected && !s_reload_pending;
+    unlock();
+    return conn;
+}
+
 const char *ha_mqtt_dev_id(void) { return s_dev_id; }
 
 void ha_mqtt_notify(void)
@@ -397,10 +440,30 @@ void ha_mqtt_notify(void)
 
 void ha_mqtt_service(void)
 {
-    if (!s_state_dirty || !s_connected) return;
+    if (!s_lock) return;
+
+    bool need_reload = false;
+    lock();
+    if (s_reload_pending) {
+        s_reload_pending = false;
+        need_reload = true;
+    }
+    unlock();
+    if (need_reload) {
+        s_state_dirty = false;
+        start_client_from_cfg();
+        return;
+    }
+
+    if (!s_state_dirty || !s_connected || !s_client) return;
     int64_t now = esp_timer_get_time();
-    if (now - s_last_pub_us < HA_PUB_MIN_INTERVAL_US) return;
+    lock();
+    int64_t last_pub = s_last_pub_us;
+    unlock();
+    if (now - last_pub < HA_PUB_MIN_INTERVAL_US) return;
+    lock();
     s_state_dirty = false;
     s_last_pub_us = now;
-    publish_states_now();
+    unlock();
+    publish_states_now(s_client);
 }

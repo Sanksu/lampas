@@ -33,3 +33,9 @@ int ha_mqtt_format_main_state(char *buf, size_t n, bool master_on, uint8_t y_pct
 
 // 格式化单路（Y 或 W）状态 JSON
 int ha_mqtt_format_ch_state(char *buf, size_t n, bool lit, uint8_t pct);
+
+// 校验 MQTT Broker 主机名/IPv4（空串视为未填，合法；非空限 <=63 字符、仅 [A-Za-z0-9.-]）
+bool ha_mqtt_host_valid(const char *host);
+
+// 校验 HA Discovery 前缀（空串视为默认，合法；非空限 <=31 字节、无空白/+/ #/首尾斜杠/双斜杠）
+bool ha_mqtt_prefix_valid(const char *prefix);

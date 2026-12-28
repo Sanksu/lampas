@@ -1,6 +1,7 @@
 // wifi_mgr.h — AP+STA 双模 WiFi 管理
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // 网络配置（存 NVS）
@@ -27,6 +28,7 @@ bool wifi_mgr_set_cfg(const wifi_cfg_t *cfg);   // 保存并存并行重连
 // 状态查询
 bool wifi_mgr_sta_connected(void);
 const char *wifi_mgr_ap_ssid(void);             // 当前 AP 名（自定义 或 Lampas-XXXX）
+void wifi_mgr_get_ap_ssid(char *buf, size_t len); // 线程安全拷贝当前 AP 名（跨任务读取优先使用）
 bool wifi_mgr_ap_enabled(void);                 // AP 热点当前是否开启（STA 连上后会自动关闭）
 void wifi_mgr_get_sta_ip(char *buf, int len);   // STA 模式 IP 字符串
 // AP 名合法性：空串=恢复默认（合法）；非空时要求每个字节在 0x20~0x7E、长度不超过 32 字节。

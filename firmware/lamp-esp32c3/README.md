@@ -1,6 +1,6 @@
 # Lampas Mainboard — ESP32-C3 双路调光台灯主板固件（ESP-IDF v5.4）
 
-Lampas 台灯主板固件独立工程，负责两路 20 kHz PWM 调光（LGS63042EP ×2）、EC11 编码器、0.91" SSD1306 OLED 动效显示、Web / WebSocket 控制、Captive Portal 配网、Home Assistant 本地 MQTT 自动发现，以及 NimBLE 被动扫描接收多台无线遥控器（复用跨端共享组件 [`firmware/common/`](../common/)）。
+Lampas 台灯主板固件独立工程，负责两路 25 kHz PWM 调光（LGS63042EP ×2）、EC11 编码器、0.91" SSD1306 OLED 动效显示、Web / WebSocket 控制、Captive Portal 配网、Home Assistant 本地 MQTT 自动发现，以及 NimBLE 被动扫描接收多台无线遥控器（复用跨端共享组件 [`firmware/common/`](../common/)）。
 
 ---
 
@@ -8,8 +8,8 @@ Lampas 台灯主板固件独立工程，负责两路 20 kHz PWM 调光（LGS6304
 
 | GPIO | 用途 | 说明 |
 |---|---|---|
-| `GPIO3` | LED1 PWM | → LGS63042 #1 EN，20 kHz |
-| `GPIO4` | LED2 PWM | → LGS63042 #2 EN，20 kHz |
+| `GPIO3` | LED1 PWM | → LGS63042 #1 EN，25 kHz |
+| `GPIO4` | LED2 PWM | → LGS63042 #2 EN，25 kHz |
 | `GPIO9` | I²C SCL | 0.91" SSD1306 OLED（strapping 脚，靠 OLED 上拉维持高电平） |
 | `GPIO8` | I²C SDA | 0.91" SSD1306 OLED（I²C 地址 `0x3C`） |
 | `GPIO5` | EC11 A | 10 kΩ 上拉 + 100 nF 硬件去抖 |
@@ -50,6 +50,6 @@ Lampas 台灯主板固件独立工程，负责两路 20 kHz PWM 调光（LGS6304
 - `GET /api/remote` · `POST /api/remote/pair` · `POST /api/remote/unbind[?id=HEX]` · `POST /api/remote/config`
 - `GET /api/config/export` · `POST /api/config/import`（完整 JSON 备份与恢复）
 - `GET/POST /api/net` · `POST /api/net/clear` · `GET /api/scan` · `GET/POST /api/boot` · `GET/POST /api/name`
-- `GET /api/ota`（固件版本/分区信息）· `POST /api/ota`（流式二进制 `.bin` OTA 升级，`curl -X POST --data-binary @build/esp32c3.bin http://<IP>/api/ota`）
+- `GET /api/ota`（固件版本/分区信息）· `POST /api/ota`（流式二进制 `.bin` OTA 升级，需带 `Content-Type: application/octet-stream` 与 `X-Lampas-OTA: 1`，例如 `curl -X POST -H "Content-Type: application/octet-stream" -H "X-Lampas-OTA: 1" --data-binary @build/esp32c3.bin http://<IP>/api/ota`）
 
 详细状态模型与边界行为见 [`docs/usage-logic.md`](../../docs/usage-logic.md) 与 [`docs/wireless-remote.md`](../../docs/wireless-remote.md)。

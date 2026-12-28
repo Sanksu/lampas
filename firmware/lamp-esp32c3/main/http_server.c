@@ -27,6 +27,7 @@
 #include "ui_task.h"        // ui_touch：网页操作也唤醒 OLED
 #include "ble_remote.h"     // 无线旋钮（CH592F）配对/解绑
 #include "ha_mqtt.h"        // Home Assistant MQTT Discovery 配置
+#include "ha_mqtt_proto.h"  // MQTT host/prefix 合法性校验
 #include "ota_mgr.h"        // 本地流式 OTA 升级与固件信息
 #include "esp_http_server.h"
 #include "esp_netif.h"      // esp_ip4addr_aton（静态 IP 校验）
@@ -34,6 +35,9 @@
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"  // vTaskDelay（清除配网延时执行）
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -116,7 +120,9 @@ static void build_state_json(char *buf, size_t n)
     cJSON_AddBoolToObject(root, "oledFlip", app_state_get_oled_flip());
     cJSON_AddNumberToObject(root, "bootStyle", app_state_get_boot_style());
     cJSON_AddNumberToObject(root, "oledSleep", app_state_get_oled_sleep_sec());
-    cJSON_AddStringToObject(root, "ap", wifi_mgr_ap_ssid());
+    char ap[33];
+    wifi_mgr_get_ap_ssid(ap, sizeof(ap));
+    cJSON_AddStringToObject(root, "ap", ap);
     cJSON_AddStringToObject(root, "ip", ip);
     cJSON_AddBoolToObject(root, "sta", wifi_mgr_sta_connected());
     char *s = cJSON_PrintUnformatted(root);
@@ -124,7 +130,9 @@ static void build_state_json(char *buf, size_t n)
         strncpy(buf, s, n - 1);
         buf[n - 1] = 0;
         free(s);
-    } else {
+    } else if (n >= 3) {
+        strcpy(buf, "{}");
+    } else if (n > 0) {
         buf[0] = 0;
     }
     cJSON_Delete(root);
@@ -133,7 +141,7 @@ static void build_state_json(char *buf, size_t n)
 // 统一的状态 JSON 响应（消除多个 handler 里重复的 set_type+build+send）
 static void send_state_json(httpd_req_t *req)
 {
-    char buf[256];
+    char buf[512];
     build_state_json(buf, sizeof(buf));
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, buf);
@@ -153,22 +161,20 @@ static esp_err_t ws_send_text(httpd_handle_t hd, int fd, const char *text)
     return httpd_ws_send_frame_async(hd, fd, &frame);
 }
 
-// 广播请求标志：任意任务置位，主循环任务在 http_ws_service() 里真正发送。
-// 这样所有 send 都在单一任务上下文完成，避免跨任务并发 send 导致帧头/帧体交错，
-// 也避免慢连接把 UI/HTTP 任务阻塞。
+// 广播请求标志与在途标志：所有 httpd_ws_* 调用严格收敛在 httpd 任务（httpd_queue_work）内执行，
+// 避免 app_main 与 httpd 并发访问 sock_db 或向刚关闭复用的 fd 错发 WS 帧。
 static volatile bool s_ws_pending = false;
+static bool s_ws_work_queued = false;
 
 void http_ws_broadcast_state(void)
 {
     s_ws_pending = true;   // 仅置位，不做 send
 }
 
-// 真正执行广播：只由主循环任务周期性调用。
-void http_ws_service(void)
+static void ws_broadcast_work(void *arg)
 {
-    if (!s_ws_pending) return;
-    s_ws_pending = false;
-    if (!s_server) return;
+    (void)arg;
+    if (!s_server || !s_ws_lock) return;
 
     int fds[MAX_WS_CLIENTS];
     int n = 0;
@@ -176,28 +182,51 @@ void http_ws_service(void)
     n = s_ws_count;
     for (int i = 0; i < n; i++) fds[i] = s_ws_fds[i];
     xSemaphoreGive(s_ws_lock);
-    if (n == 0) return;
 
-    char buf[256];
-    build_state_json(buf, sizeof(buf));
+    if (n > 0) {
+        char buf[512];
+        build_state_json(buf, sizeof(buf));
 
-    int dead[MAX_WS_CLIENTS];
-    int ndead = 0;
-    for (int i = 0; i < n; i++) {
-        // 校验：确认为 WebSocket 会话才发，防 fd 复用把 WS 帧写进普通 HTTP 连接
-        if (httpd_ws_get_fd_info(s_server, fds[i]) != HTTPD_WS_CLIENT_WEBSOCKET) {
-            dead[ndead++] = fds[i];
-            continue;
+        int dead[MAX_WS_CLIENTS];
+        int ndead = 0;
+        for (int i = 0; i < n; i++) {
+            if (httpd_ws_get_fd_info(s_server, fds[i]) != HTTPD_WS_CLIENT_WEBSOCKET ||
+                ws_send_text(s_server, fds[i], buf) != ESP_OK) {
+                dead[ndead++] = fds[i];
+            }
         }
-        if (ws_send_text(s_server, fds[i], buf) != ESP_OK) {
-            dead[ndead++] = fds[i];
+        if (ndead) {
+            xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+            for (int i = 0; i < ndead; i++) ws_remove_client_locked(dead[i]);
+            xSemaphoreGive(s_ws_lock);
+            ESP_LOGI(TAG, "%d WS client(s) dropped", ndead);
         }
     }
-    if (ndead) {
+
+    xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+    s_ws_work_queued = false;
+    xSemaphoreGive(s_ws_lock);
+}
+
+// 由主循环周期性调用：有待发广播且无在途任务时，投递到 httpd 任务线程安全发送。
+void http_ws_service(void)
+{
+    if (!s_ws_pending || !s_server || !s_ws_lock) return;
+    bool enqueue = false;
+    xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+    if (!s_ws_work_queued) {
+        s_ws_pending = false;
+        s_ws_work_queued = true;
+        enqueue = true;
+    }
+    xSemaphoreGive(s_ws_lock);
+    if (!enqueue) return;
+
+    if (httpd_queue_work(s_server, ws_broadcast_work, NULL) != ESP_OK) {
         xSemaphoreTake(s_ws_lock, portMAX_DELAY);
-        for (int i = 0; i < ndead; i++) ws_remove_client_locked(dead[i]);
+        s_ws_work_queued = false;
         xSemaphoreGive(s_ws_lock);
-        ESP_LOGI(TAG, "%d WS client(s) dropped", ndead);
+        s_ws_pending = true;
     }
 }
 
@@ -205,22 +234,33 @@ void http_ws_service(void)
 static esp_err_t ws_handler(httpd_req_t *req)
 {
     if (req->method == HTTP_GET) {
-        // 握手完成：先把首帧发出去，再把 fd 加入广播表。
-        // 顺序反了会让主循环的广播插在首帧前后，同一 socket 被并发写 → 帧交错，
-        // 前端收到两个 JSON 拼接的坏数据。
+        // 握手完成：先把首帧发出去，再把 fd 加入广播表；首帧失败则不登记
         int fd = httpd_req_to_sockfd(req);
-        char buf[256];
+        char buf[512];
         build_state_json(buf, sizeof(buf));
-        ws_send_text(req->handle, fd, buf);
+        esp_err_t err = ws_send_text(req->handle, fd, buf);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "WS initial send failed fd=%d err=%s", fd, esp_err_to_name(err));
+            return err;
+        }
         ws_add_client(fd);
         ESP_LOGI(TAG, "WS client connected fd=%d", fd);
         return ESP_OK;
     }
-    // 收到客户端帧（本设计只做推送，忽略内容）
-    httpd_ws_frame_t frame = { .type = HTTPD_WS_TYPE_TEXT };
+    // 收到客户端帧：先探长，超限断开连接防未读字节破坏后续 WS 帧解析
+    httpd_ws_frame_t frame = { 0 };
+    esp_err_t ret = httpd_ws_recv_frame(req, &frame, 0);
+    if (ret != ESP_OK) return ret;
     uint8_t tmp[128];
-    frame.payload = tmp;
-    httpd_ws_recv_frame(req, &frame, sizeof(tmp));
+    if (frame.len > sizeof(tmp)) {
+        ESP_LOGW(TAG, "WS client frame too large (%u), closing", (unsigned)frame.len);
+        return ESP_FAIL;
+    }
+    if (frame.len > 0) {
+        frame.payload = tmp;
+        ret = httpd_ws_recv_frame(req, &frame, frame.len);
+        if (ret != ESP_OK) return ret;
+    }
     return ESP_OK;
 }
 
@@ -231,18 +271,28 @@ static esp_err_t api_state_get(httpd_req_t *req)
     return ESP_OK;
 }
 
-// 从 query 取整型参数；非法（非数字）返回 def，但调用方用 -1 作非法标记可区分缺省
+// 严格解析整串十进制整数（拒绝前导空白、尾部字符、ERANGE 与超出 int 范围）
+static bool parse_int_exact(const char *s, int *out)
+{
+    if (!s || !s[0] || !out) return false;
+    if (isspace((unsigned char)s[0])) return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) return false;
+    *out = (int)v;
+    return true;
+}
+
+// 从 query 取整型参数；非法（非数字/溢出）返回 def，但调用方用 -1 作非法标记可区分缺省
 static int query_int(httpd_req_t *req, const char *key, int def)
 {
     char qs[128];
     if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) != ESP_OK) return def;
     char val[16];
-    if (httpd_query_key_value(qs, key, val, sizeof(val)) == ESP_OK) {
-        // 严格解析：必须整体是整数
-        char *end = NULL;
-        long v = strtol(val, &end, 10);
-        if (end == val || *end != 0) return def;   // 非数字 → 视为缺省
-        return (int)v;
+    int v = 0;
+    if (httpd_query_key_value(qs, key, val, sizeof(val)) == ESP_OK && parse_int_exact(val, &v)) {
+        return v;
     }
     return def;
 }
@@ -256,10 +306,7 @@ static bool query_int_strict(httpd_req_t *req, const char *key, int *out, bool *
     if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) != ESP_OK) return false;
     char val[16];
     if (httpd_query_key_value(qs, key, val, sizeof(val)) != ESP_OK) return false;
-    char *end = NULL;
-    long v = strtol(val, &end, 10);
-    if (end == val || *end != 0) { *bad = true; return true; }
-    *out = (int)v;
+    if (!parse_int_exact(val, out)) { *bad = true; return true; }
     return true;
 }
 
@@ -296,8 +343,18 @@ static esp_err_t api_lamp_post(httpd_req_t *req)
     has_on = query_int_strict(req, "on", &on, &bad);
     if (bad) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad on"); return ESP_FAIL; }
 
-    if (has_pct) app_state_set_pct(idx, pct);
-    if (has_on)  app_state_set_on(idx, on != 0);
+    if (has_pct && has_on) {
+        if ((pct > 0 && on == 0) || (pct == 0 && on != 0)) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "conflicting pct and on");
+            return ESP_FAIL;
+        }
+        // pct 与 on 语义一致时只调一次 set_pct，避免先开后关闪亮或旧记忆覆盖 0
+        app_state_set_pct(idx, pct);
+    } else if (has_pct) {
+        app_state_set_pct(idx, pct);
+    } else if (has_on) {
+        app_state_set_on(idx, on != 0);
+    }
 
     send_state_json(req);
     return ESP_OK;
@@ -394,8 +451,144 @@ static esp_err_t api_oled_sleep_post(httpd_req_t *req)
     return ESP_OK;
 }
 
+// ---------- 公共 JSON 请求体读取与校验 ----------
+// 括号嵌套深度预检：cJSON 递归下降，深嵌套会撑爆 httpd 8KB 栈。
+// 请求体很小，正常配置远达不到；超过限制直接拒绝。
+static bool json_depth_ok(const char *s, int max_depth)
+{
+    int depth = 0;
+    bool in_str = false, esc = false;
+    for (const char *p = s; *p; p++) {
+        char c = *p;
+        if (in_str) {
+            if (esc) { esc = false; }
+            else if (c == '\\') { esc = true; }
+            else if (c == '"') { in_str = false; }
+            continue;
+        }
+        if (c == '"') { in_str = true; }
+        else if (c == '{' || c == '[') { if (++depth > max_depth) return false; }
+        else if (c == '}' || c == ']') { if (depth > 0) depth--; }
+    }
+    return true;
+}
+
+// 循环完整读取 content_len 字节请求体并做 JSON 深度预检；超限直接拒收并关闭连接，防截断污染 Keep-Alive
+static bool read_json_body_exact(httpd_req_t *req, char *buf, size_t buf_sz)
+{
+    int len = req->content_len;
+    if (len <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body");
+        return false;
+    }
+    if ((size_t)len >= buf_sz) {
+        httpd_resp_set_status(req, "413 Payload Too Large");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_sendstr(req, "body too large");
+        return false;
+    }
+    int got = 0;
+    int timeouts = 0;
+    while (got < len) {
+        int r = httpd_req_recv(req, buf + got, (size_t)(len - got));
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts >= 3) {
+                httpd_resp_set_status(req, "408 Request Timeout");
+                httpd_resp_set_type(req, "text/plain");
+                httpd_resp_set_hdr(req, "Connection", "close");
+                httpd_resp_sendstr(req, "recv timeout");
+                return false;
+            }
+            continue;
+        }
+        if (r <= 0) {
+            httpd_resp_set_hdr(req, "Connection", "close");
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "recv failed");
+            return false;
+        }
+        timeouts = 0;
+        got += r;
+    }
+    buf[len] = '\0';
+    if (!json_depth_ok(buf, 8)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json too deep");
+        return false;
+    }
+    return true;
+}
+
+// 严格读取对象内的整数属性：缺省返回 true (*present=false)；非数字、小数或越界返回 false
+static bool json_get_int_range(cJSON *obj, const char *key, int lo, int hi,
+                               bool *present, int *out)
+{
+    cJSON *it = cJSON_GetObjectItem(obj, key);
+    if (!it) {
+        if (present) *present = false;
+        return true;
+    }
+    if (!cJSON_IsNumber(it)) return false;
+    double d = it->valuedouble;
+    if (!(d >= (double)lo && d <= (double)hi && d == (double)(int)d)) return false;
+    if (present) *present = true;
+    if (out) *out = (int)d;
+    return true;
+}
+
+static bool parse_remote_cfg_json(cJSON *j, app_remote_cfg_t *cfg)
+{
+    if (!cJSON_IsObject(j) || !cfg) return false;
+    bool present = false;
+    int val = 0;
+    if (!json_get_int_range(j, "flip", 0, 1, &present, &val)) return false;
+    if (present) cfg->flip_power = (uint8_t)val;
+    if (!json_get_int_range(j, "flatRot", 0, APP_REM_ROT_COUNT - 1, &present, &val)) return false;
+    if (present) cfg->flat_rot = (uint8_t)val;
+    if (!json_get_int_range(j, "tiltRot", 0, APP_REM_ROT_COUNT - 1, &present, &val)) return false;
+    if (present) cfg->tilt_rot = (uint8_t)val;
+    if (!json_get_int_range(j, "doubleTap", 0, APP_REM_BTN_COUNT - 1, &present, &val)) return false;
+    if (present) cfg->edge_flick = (uint8_t)val;
+    if (!json_get_int_range(j, "tripleTap", 0, APP_REM_BTN_COUNT - 1, &present, &val)) return false;
+    if (present) cfg->btn_dblclick = (uint8_t)val;
+    if (!json_get_int_range(j, "btnClick", 0, APP_REM_BTN_COUNT - 1, &present, &val)) return false;
+    if (present) cfg->btn_click = (uint8_t)val;
+    if (!json_get_int_range(j, "edgePreset", 0, 1, &present, &val)) return false;
+    if (present) cfg->edge_preset = (uint8_t)val;
+    return true;
+}
+
+static bool parse_hex_id_strict(const char *s, uint32_t *out)
+{
+    if (!s || !s[0] || !out) return false;
+    size_t len = strlen(s);
+    if (len > 8) return false;
+    uint32_t val = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isxdigit(c)) return false;
+        uint32_t d = (c >= '0' && c <= '9') ? (uint32_t)(c - '0')
+                   : (c >= 'a' && c <= 'f') ? (uint32_t)(c - 'a' + 10)
+                                            : (uint32_t)(c - 'A' + 10);
+        val = (val << 4) | d;
+    }
+    if (val == 0) return false;
+    *out = val;
+    return true;
+}
+
+static bool is_octet_stream_ctype(const char *s)
+{
+    static const char k_expected[] = "application/octet-stream";
+    const size_t elen = sizeof(k_expected) - 1u;
+    if (!s) return false;
+    for (size_t i = 0; i < elen; i++) {
+        if ((char)tolower((unsigned char)s[i]) != k_expected[i]) return false;
+    }
+    char next = s[elen];
+    return next == '\0' || next == ';' || next == ' ' || next == '\t';
+}
+
 // ---------- REST: /api/ha（Home Assistant 本地 MQTT Discovery 配置）----------
-static bool json_depth_ok(const char *s, int max_depth);   // 前向声明
 
 static esp_err_t api_ha_get(httpd_req_t *req)
 {
@@ -421,12 +614,7 @@ static esp_err_t api_ha_post(httpd_req_t *req)
 {
     ui_touch();
     char body[512];
-    int total = req->content_len < (int)sizeof(body) - 1 ? req->content_len : (int)sizeof(body) - 1;
-    if (total <= 0) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body"); return ESP_FAIL; }
-    int r = httpd_req_recv(req, body, total);
-    if (r <= 0) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body"); return ESP_FAIL; }
-    body[r] = 0;
-    if (!json_depth_ok(body, 8)) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json too deep"); return ESP_FAIL; }
+    if (!read_json_body_exact(req, body, sizeof(body))) return ESP_FAIL;
 
     cJSON *root = cJSON_Parse(body);
     if (!root || !cJSON_IsObject(root)) {
@@ -438,41 +626,86 @@ static esp_err_t api_ha_post(httpd_req_t *req)
     ha_mqtt_cfg_t c;
     ha_mqtt_get_cfg(&c);
 
+    bool bad = false;
+    const char *bad_msg = "bad field";
+
     cJSON *it = cJSON_GetObjectItem(root, "enabled");
-    if (it && cJSON_IsBool(it)) c.enabled = cJSON_IsTrue(it);
+    if (it) {
+        if (!cJSON_IsBool(it)) { bad = true; bad_msg = "bad enabled"; }
+        else c.enabled = cJSON_IsTrue(it);
+    }
 
     it = cJSON_GetObjectItem(root, "host");
-    if (it && cJSON_IsString(it) && it->valuestring) {
-        strncpy(c.host, it->valuestring, sizeof(c.host) - 1);
-        c.host[sizeof(c.host) - 1] = 0;
-    }
-    it = cJSON_GetObjectItem(root, "port");
-    if (it && cJSON_IsNumber(it)) {
-        int pv = it->valueint;
-        if (pv < 1 || pv > 65535) {
-            cJSON_Delete(root);
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad port");
-            return ESP_FAIL;
+    if (!bad && it) {
+        if (!cJSON_IsString(it) || !it->valuestring ||
+            strlen(it->valuestring) >= sizeof(c.host) ||
+            !ha_mqtt_host_valid(it->valuestring)) {
+            bad = true; bad_msg = "bad host";
+        } else {
+            strncpy(c.host, it->valuestring, sizeof(c.host) - 1);
+            c.host[sizeof(c.host) - 1] = 0;
         }
+    }
+
+    bool has_port = false;
+    int pv = 0;
+    if (!bad && !json_get_int_range(root, "port", 1, 65535, &has_port, &pv)) {
+        bad = true; bad_msg = "bad port";
+    } else if (has_port) {
         c.port = (uint16_t)pv;
     }
+
     it = cJSON_GetObjectItem(root, "user");
-    if (it && cJSON_IsString(it) && it->valuestring) {
-        strncpy(c.user, it->valuestring, sizeof(c.user) - 1);
-        c.user[sizeof(c.user) - 1] = 0;
+    if (!bad && it) {
+        if (!cJSON_IsString(it) || !it->valuestring || strlen(it->valuestring) >= sizeof(c.user)) {
+            bad = true; bad_msg = "bad user";
+        } else {
+            strncpy(c.user, it->valuestring, sizeof(c.user) - 1);
+            c.user[sizeof(c.user) - 1] = 0;
+        }
     }
+
+    bool clear_pass = false;
+    it = cJSON_GetObjectItem(root, "clearPass");
+    if (!bad && it) {
+        if (!cJSON_IsBool(it)) { bad = true; bad_msg = "bad clearPass"; }
+        else clear_pass = cJSON_IsTrue(it);
+    }
+
     it = cJSON_GetObjectItem(root, "pass");
-    if (it && cJSON_IsString(it) && it->valuestring && it->valuestring[0]) {
-        strncpy(c.pass, it->valuestring, sizeof(c.pass) - 1);
-        c.pass[sizeof(c.pass) - 1] = 0;
+    if (!bad && it) {
+        if (!cJSON_IsString(it) || !it->valuestring || strlen(it->valuestring) >= sizeof(c.pass)) {
+            bad = true; bad_msg = "bad pass";
+        } else if (!clear_pass && it->valuestring[0]) {
+            strncpy(c.pass, it->valuestring, sizeof(c.pass) - 1);
+            c.pass[sizeof(c.pass) - 1] = 0;
+        }
     }
+    if (!bad && clear_pass) {
+        c.pass[0] = '\0';
+    }
+
     it = cJSON_GetObjectItem(root, "prefix");
-    if (it && cJSON_IsString(it) && it->valuestring) {
-        strncpy(c.prefix, it->valuestring, sizeof(c.prefix) - 1);
-        c.prefix[sizeof(c.prefix) - 1] = 0;
+    if (!bad && it) {
+        if (!cJSON_IsString(it) || !it->valuestring ||
+            strlen(it->valuestring) >= sizeof(c.prefix) ||
+            !ha_mqtt_prefix_valid(it->valuestring)) {
+            bad = true; bad_msg = "bad prefix";
+        } else {
+            strncpy(c.prefix, it->valuestring, sizeof(c.prefix) - 1);
+            c.prefix[sizeof(c.prefix) - 1] = 0;
+        }
+    }
+
+    if (!bad && c.enabled && !c.host[0]) {
+        bad = true; bad_msg = "missing host";
     }
     cJSON_Delete(root);
 
+    if (bad) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, bad_msg);
+        return ESP_FAIL;
+    }
     if (!ha_mqtt_set_cfg(&c)) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ha save failed");
         return ESP_FAIL;
@@ -481,7 +714,6 @@ static esp_err_t api_ha_post(httpd_req_t *req)
 }
 
 // ---------- REST: /api/presets（快捷场景预设，存 NVS，最多 8 个）----------
-static bool json_depth_ok(const char *s, int max_depth);   // 前向声明
 
 static void send_presets_json(httpd_req_t *req)
 {
@@ -512,12 +744,7 @@ static esp_err_t api_presets_post(httpd_req_t *req)
 {
     ui_touch();
     char body[768];
-    int total = req->content_len < (int)sizeof(body) - 1 ? req->content_len : (int)sizeof(body) - 1;
-    if (total <= 0) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body"); return ESP_FAIL; }
-    int r = httpd_req_recv(req, body, total);
-    if (r <= 0) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body"); return ESP_FAIL; }
-    body[r] = 0;
-    if (!json_depth_ok(body, 8)) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json too deep"); return ESP_FAIL; }
+    if (!read_json_body_exact(req, body, sizeof(body))) return ESP_FAIL;
 
     cJSON *arr = cJSON_Parse(body);
     if (!arr || !cJSON_IsArray(arr)) {
@@ -540,15 +767,14 @@ static esp_err_t api_presets_post(httpd_req_t *req)
         cJSON *o = cJSON_GetArrayItem(arr, i);
         if (!cJSON_IsObject(o)) { bad = true; break; }
         cJSON *jn = cJSON_GetObjectItem(o, "name");
-        cJSON *jy = cJSON_GetObjectItem(o, "y");
-        cJSON *jw = cJSON_GetObjectItem(o, "w");
+        bool py = false, pw = false;
+        int yv = 0, wv = 0;
         if (!cJSON_IsString(jn) || !jn->valuestring || !jn->valuestring[0] ||
-            !cJSON_IsNumber(jy) || !cJSON_IsNumber(jw)) {
+            strlen(jn->valuestring) >= APP_PRESET_NAME_MAX ||
+            !json_get_int_range(o, "y", 0, 100, &py, &yv) || !py ||
+            !json_get_int_range(o, "w", 0, 100, &pw, &wv) || !pw) {
             bad = true; break;
         }
-        int yv = jy->valueint;
-        int wv = jw->valueint;
-        if (yv < 0 || yv > 100 || wv < 0 || wv > 100) { bad = true; break; }
         strncpy(items[i].name, jn->valuestring, APP_PRESET_NAME_MAX - 1);
         items[i].name[APP_PRESET_NAME_MAX - 1] = '\0';
         items[i].y = (uint8_t)yv;
@@ -589,6 +815,7 @@ static void send_remote_json(httpd_req_t *req)
     }
     cJSON_AddBoolToObject(root, "pairing", ble_remote_is_pairing());
     cJSON_AddNumberToObject(root, "remainSec", ble_remote_pairing_remain_sec());
+    cJSON_AddNumberToObject(root, "lastPairSeq", (double)ble_remote_pair_seq());
 
     app_remote_cfg_t cfg;
     app_state_get_remote_cfg(&cfg);
@@ -627,21 +854,35 @@ static esp_err_t api_remote_unbind_post(httpd_req_t *req)
 {
     ui_touch();
     char qs[64] = {0}, id_val[20] = {0};
-    if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK
-        && httpd_query_key_value(qs, "id", id_val, sizeof(id_val)) == ESP_OK
-        && id_val[0] != '\0') {
-        char *end = NULL;
-        unsigned long parsed = strtoul(id_val, &end, 16);
-        if (!end || *end != '\0' || parsed == 0 || parsed > 0xFFFFFFFFUL) {
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid id");
+    esp_err_t qe = httpd_req_get_url_query_str(req, qs, sizeof(qs));
+    if (qe == ESP_ERR_HTTPD_RESULT_TRUNC || (qe != ESP_OK && qe != ESP_ERR_NOT_FOUND)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad query");
+        return ESP_FAIL;
+    }
+    if (qe == ESP_OK) {
+        esp_err_t ie = httpd_query_key_value(qs, "id", id_val, sizeof(id_val));
+        if (ie == ESP_ERR_HTTPD_RESULT_TRUNC || (ie != ESP_OK && ie != ESP_ERR_NOT_FOUND)) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad id");
             return ESP_FAIL;
         }
-        if (!ble_remote_unbind_id((uint32_t)parsed)) {
-            httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "remote not found");
-            return ESP_FAIL;
+        if (ie == ESP_OK) {
+            uint32_t parsed = 0;
+            if (!parse_hex_id_strict(id_val, &parsed)) {
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid id");
+                return ESP_FAIL;
+            }
+            ble_unbind_res_t ur = ble_remote_unbind_id(parsed);
+            if (ur == BLE_UNBIND_NOT_FOUND) {
+                httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "remote not found");
+                return ESP_FAIL;
+            }
+            if (ur != BLE_UNBIND_OK) {
+                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "unbind failed");
+                return ESP_FAIL;
+            }
+            send_remote_json(req);
+            return ESP_OK;
         }
-        send_remote_json(req);
-        return ESP_OK;
     }
 
     if (!ble_remote_unbind()) {
@@ -654,18 +895,8 @@ static esp_err_t api_remote_unbind_post(httpd_req_t *req)
 
 static esp_err_t api_remote_config_post(httpd_req_t *req)
 {
-    char body[256] = {0};
-    int len = req->content_len;
-    if (len <= 0 || len >= (int)sizeof(body)) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad body");
-        return ESP_FAIL;
-    }
-    int got = httpd_req_recv(req, body, len);
-    if (got <= 0) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "recv failed");
-        return ESP_FAIL;
-    }
-    body[got] = '\0';
+    char body[256];
+    if (!read_json_body_exact(req, body, sizeof(body))) return ESP_FAIL;
 
     cJSON *j = cJSON_Parse(body);
     if (!j || !cJSON_IsObject(j)) {
@@ -676,18 +907,15 @@ static esp_err_t api_remote_config_post(httpd_req_t *req)
 
     app_remote_cfg_t cfg;
     app_state_get_remote_cfg(&cfg);
-    cJSON *v;
-    if ((v = cJSON_GetObjectItem(j, "flip"))       && cJSON_IsNumber(v)) cfg.flip_power  = (uint8_t)v->valueint;
-    if ((v = cJSON_GetObjectItem(j, "flatRot"))    && cJSON_IsNumber(v)) cfg.flat_rot    = (uint8_t)v->valueint;
-    if ((v = cJSON_GetObjectItem(j, "tiltRot"))    && cJSON_IsNumber(v)) cfg.tilt_rot    = (uint8_t)v->valueint;
-    if ((v = cJSON_GetObjectItem(j, "doubleTap"))  && cJSON_IsNumber(v)) cfg.edge_flick   = (uint8_t)v->valueint;
-    if ((v = cJSON_GetObjectItem(j, "tripleTap"))  && cJSON_IsNumber(v)) cfg.btn_dblclick = (uint8_t)v->valueint;
-    if ((v = cJSON_GetObjectItem(j, "btnClick"))   && cJSON_IsNumber(v)) cfg.btn_click   = (uint8_t)v->valueint;
-    if ((v = cJSON_GetObjectItem(j, "edgePreset")) && cJSON_IsNumber(v)) cfg.edge_preset = (uint8_t)v->valueint;
+    bool valid = parse_remote_cfg_json(j, &cfg);
     cJSON_Delete(j);
 
-    if (!app_state_set_remote_cfg(&cfg)) {
+    if (!valid) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid config");
+        return ESP_FAIL;
+    }
+    if (!app_state_set_remote_cfg(&cfg)) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "remote config save failed");
         return ESP_FAIL;
     }
     send_remote_json(req);
@@ -756,6 +984,7 @@ static esp_err_t api_config_import_post(httpd_req_t *req)
 {
     int len = req->content_len;
     if (len <= 0 || len > 2048) {
+        httpd_resp_set_hdr(req, "Connection", "close");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad body size");
         return ESP_FAIL;
     }
@@ -764,11 +993,10 @@ static esp_err_t api_config_import_post(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
         return ESP_FAIL;
     }
-    int got = 0;
-    while (got < len) {
-        int r = httpd_req_recv(req, body + got, len - got);
-        if (r <= 0) { free(body); httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "recv failed"); return ESP_FAIL; }
-        got += r;
+    bool read_ok = read_json_body_exact(req, body, (size_t)len + 1u);
+    if (!read_ok) {
+        free(body);
+        return ESP_FAIL;
     }
     cJSON *j = cJSON_Parse(body);
     free(body);
@@ -778,76 +1006,130 @@ static esp_err_t api_config_import_post(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    // 先完成全字段类型与范围校验，通过后再统一落盘，杜绝半写入与静默吞错
+    bool has_dev = false, has_swap = false, has_boot = false, has_flip = false;
+    bool has_oboot = false, has_osleep = false, has_presets = false, has_rids = false, has_rcfg = false;
+    const char *dev_name = NULL;
+    bool lamp_swap = false, oled_flip = false;
+    int boot_mode = 0, oled_boot = 0, oled_sleep = 0;
+    app_preset_t plist[APP_PRESET_MAX];
+    int preset_n = 0;
+    uint32_t rids[APP_REMOTE_MAX] = {0};
+    int rids_n = 0;
+    app_remote_cfg_t rcfg;
+    app_state_get_remote_cfg(&rcfg);
+    memset(plist, 0, sizeof(plist));
+
+    bool valid = true;
+    const char *err_msg = "invalid config";
     cJSON *v;
-    if ((v = cJSON_GetObjectItem(j, "deviceName")) && cJSON_IsString(v) && v->valuestring[0]) {
-        if (app_state_set_device_name(v->valuestring)) {
-            ui_devname_changed();
+
+    if ((v = cJSON_GetObjectItem(j, "deviceName"))) {
+        if (!cJSON_IsString(v) || !v->valuestring) { valid = false; err_msg = "bad deviceName"; }
+        else if (v->valuestring[0]) {
+            if (!app_state_device_name_valid(v->valuestring)) { valid = false; err_msg = "bad deviceName"; }
+            else { has_dev = true; dev_name = v->valuestring; }
         }
     }
-    if ((v = cJSON_GetObjectItem(j, "lampSwap")) && cJSON_IsBool(v)) {
-        app_state_set_lamp_swap(cJSON_IsTrue(v));
+    if (valid && (v = cJSON_GetObjectItem(j, "lampSwap"))) {
+        if (!cJSON_IsBool(v)) { valid = false; err_msg = "bad lampSwap"; }
+        else { has_swap = true; lamp_swap = cJSON_IsTrue(v); }
     }
-    if ((v = cJSON_GetObjectItem(j, "bootMode")) && cJSON_IsNumber(v)) {
-        app_state_set_boot_mode((app_boot_mode_t)v->valueint);
+    if (valid && !json_get_int_range(j, "bootMode", BOOT_RESTORE, BOOT_ALL_OFF, &has_boot, &boot_mode)) {
+        valid = false; err_msg = "bad bootMode";
     }
-    if ((v = cJSON_GetObjectItem(j, "oledFlip")) && cJSON_IsBool(v)) {
-        app_state_set_oled_flip(cJSON_IsTrue(v));
+    if (valid && (v = cJSON_GetObjectItem(j, "oledFlip"))) {
+        if (!cJSON_IsBool(v)) { valid = false; err_msg = "bad oledFlip"; }
+        else { has_flip = true; oled_flip = cJSON_IsTrue(v); }
     }
-    if ((v = cJSON_GetObjectItem(j, "oledBoot")) && cJSON_IsNumber(v)) {
-        app_state_set_boot_style((uint8_t)v->valueint);
+    if (valid && !json_get_int_range(j, "oledBoot", 0, APP_BOOT_STYLE_COUNT - 1, &has_oboot, &oled_boot)) {
+        valid = false; err_msg = "bad oledBoot";
     }
-    if ((v = cJSON_GetObjectItem(j, "oledSleep")) && cJSON_IsNumber(v)) {
-        app_state_set_oled_sleep_sec((uint16_t)v->valueint);
+    if (valid && !json_get_int_range(j, "oledSleep", 0, APP_OLED_SLEEP_MAX_SEC, &has_osleep, &oled_sleep)) {
+        valid = false; err_msg = "bad oledSleep";
+    } else if (valid && has_osleep && oled_sleep != 0 && oled_sleep < APP_OLED_SLEEP_MIN_SEC) {
+        valid = false; err_msg = "bad oledSleep";
     }
-    if ((v = cJSON_GetObjectItem(j, "presets")) && cJSON_IsArray(v)) {
-        int n = cJSON_GetArraySize(v);
-        if (n >= 0 && n <= APP_PRESET_MAX) {
-            app_preset_t plist[APP_PRESET_MAX];
-            memset(plist, 0, sizeof(plist));
-            bool ok = true;
-            for (int i = 0; i < n; i++) {
-                cJSON *it = cJSON_GetArrayItem(v, i);
-                cJSON *nm = cJSON_GetObjectItem(it, "name");
-                cJSON *yv = cJSON_GetObjectItem(it, "y");
-                cJSON *wv = cJSON_GetObjectItem(it, "w");
-                if (!cJSON_IsString(nm) || !cJSON_IsNumber(yv) || !cJSON_IsNumber(wv)) { ok = false; break; }
-                strncpy(plist[i].name, nm->valuestring, sizeof(plist[i].name) - 1);
-                plist[i].y = (uint8_t)yv->valueint;
-                plist[i].w = (uint8_t)wv->valueint;
-            }
-            if (ok) app_state_set_presets(plist, n);
-        }
-    }
-    if ((v = cJSON_GetObjectItem(j, "remoteIds")) && cJSON_IsArray(v)) {
-        int n = cJSON_GetArraySize(v);
-        if (n >= 0 && n <= APP_REMOTE_MAX) {
-            uint32_t rids[APP_REMOTE_MAX] = {0};
-            int valid = 0;
-            for (int i = 0; i < n; i++) {
-                cJSON *it = cJSON_GetArrayItem(v, i);
-                if (!cJSON_IsString(it)) continue;
-                unsigned long val = strtoul(it->valuestring, NULL, 16);
-                if (val > 0 && val <= 0xFFFFFFFFUL) rids[valid++] = (uint32_t)val;
-            }
-            if (app_state_set_remote_ids(rids, valid)) {
-                ble_remote_reload_bound();
+    if (valid && (v = cJSON_GetObjectItem(j, "presets"))) {
+        if (!cJSON_IsArray(v)) { valid = false; err_msg = "bad presets"; }
+        else {
+            int n = cJSON_GetArraySize(v);
+            if (n < 0 || n > APP_PRESET_MAX) { valid = false; err_msg = "bad presets"; }
+            else {
+                has_presets = true;
+                preset_n = n;
+                for (int i = 0; i < n; i++) {
+                    cJSON *it = cJSON_GetArrayItem(v, i);
+                    cJSON *nm = cJSON_IsObject(it) ? cJSON_GetObjectItem(it, "name") : NULL;
+                    bool py = false, pw = false;
+                    int yv = 0, wv = 0;
+                    if (!cJSON_IsString(nm) || !nm->valuestring || !nm->valuestring[0] ||
+                        strlen(nm->valuestring) >= APP_PRESET_NAME_MAX ||
+                        !json_get_int_range(it, "y", 0, 100, &py, &yv) || !py ||
+                        !json_get_int_range(it, "w", 0, 100, &pw, &wv) || !pw) {
+                        valid = false; err_msg = "bad preset item";
+                        break;
+                    }
+                    strncpy(plist[i].name, nm->valuestring, sizeof(plist[i].name) - 1);
+                    plist[i].y = (uint8_t)yv;
+                    plist[i].w = (uint8_t)wv;
+                }
             }
         }
     }
-    if ((v = cJSON_GetObjectItem(j, "remoteCfg")) && cJSON_IsObject(v)) {
-        app_remote_cfg_t rcfg;
-        app_state_get_remote_cfg(&rcfg);
-        cJSON *f;
-        if ((f = cJSON_GetObjectItem(v, "flip"))       && cJSON_IsNumber(f)) rcfg.flip_power  = (uint8_t)f->valueint;
-        if ((f = cJSON_GetObjectItem(v, "flatRot"))    && cJSON_IsNumber(f)) rcfg.flat_rot    = (uint8_t)f->valueint;
-        if ((f = cJSON_GetObjectItem(v, "tiltRot"))    && cJSON_IsNumber(f)) rcfg.tilt_rot    = (uint8_t)f->valueint;
-        if ((f = cJSON_GetObjectItem(v, "doubleTap"))  && cJSON_IsNumber(f)) rcfg.edge_flick   = (uint8_t)f->valueint;
-        if ((f = cJSON_GetObjectItem(v, "tripleTap"))  && cJSON_IsNumber(f)) rcfg.btn_dblclick = (uint8_t)f->valueint;
-        if ((f = cJSON_GetObjectItem(v, "btnClick"))   && cJSON_IsNumber(f)) rcfg.btn_click   = (uint8_t)f->valueint;
-        if ((f = cJSON_GetObjectItem(v, "edgePreset")) && cJSON_IsNumber(f)) rcfg.edge_preset = (uint8_t)f->valueint;
-        app_state_set_remote_cfg(&rcfg);
+    if (valid && (v = cJSON_GetObjectItem(j, "remoteIds"))) {
+        if (!cJSON_IsArray(v)) { valid = false; err_msg = "bad remoteIds"; }
+        else {
+            int n = cJSON_GetArraySize(v);
+            if (n < 0 || n > APP_REMOTE_MAX) { valid = false; err_msg = "bad remoteIds"; }
+            else {
+                has_rids = true;
+                rids_n = n;
+                for (int i = 0; i < n; i++) {
+                    cJSON *it = cJSON_GetArrayItem(v, i);
+                    if (!cJSON_IsString(it) || !parse_hex_id_strict(it->valuestring, &rids[i])) {
+                        valid = false; err_msg = "bad remoteId";
+                        break;
+                    }
+                }
+            }
+        }
     }
+    if (valid && (v = cJSON_GetObjectItem(j, "remoteCfg"))) {
+        if (!parse_remote_cfg_json(v, &rcfg)) {
+            valid = false; err_msg = "bad remoteCfg";
+        } else {
+            has_rcfg = true;
+        }
+    }
+
+    if (!valid) {
+        cJSON_Delete(j);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, err_msg);
+        return ESP_FAIL;
+    }
+
+    bool save_ok = true;
+    if (has_dev) {
+        if (app_state_set_device_name(dev_name)) ui_devname_changed();
+        else save_ok = false;
+    }
+    if (has_swap    && !app_state_set_lamp_swap(lamp_swap)) save_ok = false;
+    if (has_boot    && !app_state_set_boot_mode((app_boot_mode_t)boot_mode)) save_ok = false;
+    if (has_flip    && !app_state_set_oled_flip(oled_flip)) save_ok = false;
+    if (has_oboot   && !app_state_set_boot_style((uint8_t)oled_boot)) save_ok = false;
+    if (has_osleep  && !app_state_set_oled_sleep_sec((uint16_t)oled_sleep)) save_ok = false;
+    if (has_presets && !app_state_set_presets(plist, preset_n)) save_ok = false;
+    if (has_rids && !ble_remote_set_bound_ids(rids, (size_t)rids_n)) {
+        save_ok = false;
+    }
+    if (has_rcfg && !app_state_set_remote_cfg(&rcfg)) save_ok = false;
     cJSON_Delete(j);
+
+    if (!save_ok) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "config save failed");
+        return ESP_FAIL;
+    }
 
     ui_touch();
     http_ws_broadcast_state();
@@ -903,13 +1185,16 @@ static esp_err_t api_boot_post(httpd_req_t *req)
         return ESP_FAIL;
     }
     bool ok = app_state_set_boot_mode((app_boot_mode_t)mode);
+    if (!ok) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "boot mode save failed");
+        return ESP_FAIL;
+    }
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
 
 // ---------- REST: /api/name（设备名 / AP 名）----------
-static bool json_depth_ok(const char *s, int max_depth);   // 前向声明（定义在下方）
 
 static esp_err_t api_name_get(httpd_req_t *req)
 {
@@ -917,7 +1202,9 @@ static esp_err_t api_name_get(httpd_req_t *req)
     app_state_get_device_name(devname, sizeof(devname));
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "device", devname);
-    cJSON_AddStringToObject(root, "ap", wifi_mgr_ap_ssid());
+    char ap[33];
+    wifi_mgr_get_ap_ssid(ap, sizeof(ap));
+    cJSON_AddStringToObject(root, "ap", ap);
     // 热点当前是否开启：前端据此决定保存名字后的提示（热点关着时不会即时生效）
     cJSON_AddBoolToObject(root, "apOn", wifi_mgr_ap_enabled());
     char *s = cJSON_PrintUnformatted(root);
@@ -932,39 +1219,44 @@ static esp_err_t api_name_post(httpd_req_t *req)
 {
     ui_touch();
     char body[256];
-    int total = req->content_len < (int)sizeof(body) - 1 ? req->content_len : (int)sizeof(body) - 1;
-    if (total <= 0) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body"); return ESP_FAIL; }
-    int r = httpd_req_recv(req, body, total);
-    if (r <= 0) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body"); return ESP_FAIL; }
-    body[r] = 0;
-    if (!json_depth_ok(body, 8)) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json too deep"); return ESP_FAIL; }
+    if (!read_json_body_exact(req, body, sizeof(body))) return ESP_FAIL;
     cJSON *root = cJSON_Parse(body);
     if (!root || !cJSON_IsObject(root)) { if (root) cJSON_Delete(root); httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad json"); return ESP_FAIL; }
 
-    bool ok = true;
+    // 先校验两个字段，全部合法后再写 NVS（避免 device 已写入而 ap 非法导致半成功）
     bool bad_input = false;
     cJSON *dn = cJSON_GetObjectItem(root, "device");
     cJSON *an = cJSON_GetObjectItem(root, "ap");
     if (dn) {
-        if (!cJSON_IsString(dn) || !dn->valuestring) { ok = false; bad_input = true; }
-        else if (!app_state_set_device_name(dn->valuestring)) { ok = false; bad_input = true; }
-        else ui_devname_changed();   // 让 OLED 重读设备名并重绘
+        if (!cJSON_IsString(dn) || !dn->valuestring) bad_input = true;
+        else if (dn->valuestring[0] && !app_state_device_name_valid(dn->valuestring)) bad_input = true;
     }
     if (an) {
-        if (!cJSON_IsString(an) || !an->valuestring) { ok = false; bad_input = true; }
-        // 热点名：非空时只能可打印 ASCII、不超过 32 字节（否则按字节截断会切坏多字节字符）
-        else if (!wifi_mgr_ap_name_valid(an->valuestring)) { ok = false; bad_input = true; }
-        else if (!wifi_mgr_set_ap_name(an->valuestring)) ok = false;
+        if (!cJSON_IsString(an) || !an->valuestring || !wifi_mgr_ap_name_valid(an->valuestring)) {
+            bad_input = true;
+        }
     }
-    cJSON_Delete(root);
     if (bad_input) {
-        // 名字非法（设备名超 21 字符或含非 ASCII；热点名含非 ASCII 或超 32 字节）：
-        // 明确回 400，前端据此提示具体规则，而不是笼统失败
+        cJSON_Delete(root);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid name");
         return ESP_FAIL;
     }
+
+    bool ok = true;
+    if (dn) {
+        if (app_state_set_device_name(dn->valuestring)) ui_devname_changed();
+        else ok = false;
+    }
+    if (an) {
+        if (!wifi_mgr_set_ap_name(an->valuestring)) ok = false;
+    }
+    cJSON_Delete(root);
+    if (!ok) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "name save failed");
+        return ESP_FAIL;
+    }
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
 
@@ -984,7 +1276,9 @@ static esp_err_t api_net_get(httpd_req_t *req)
     cJSON_AddStringToObject(root, "staticIp", c.static_ip);
     cJSON_AddStringToObject(root, "gateway", c.gateway);
     cJSON_AddStringToObject(root, "netmask", c.netmask);
-    cJSON_AddStringToObject(root, "ap", wifi_mgr_ap_ssid());
+    char ap[33];
+    wifi_mgr_get_ap_ssid(ap, sizeof(ap));
+    cJSON_AddStringToObject(root, "ap", ap);
     char ip[20]; wifi_mgr_get_sta_ip(ip, sizeof(ip));
     cJSON_AddStringToObject(root, "ip", ip);
     cJSON_AddBoolToObject(root, "sta", wifi_mgr_sta_connected());
@@ -992,43 +1286,22 @@ static esp_err_t api_net_get(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "lastClear", s_last_clear_ok);
     char *s = cJSON_PrintUnformatted(root);
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, s);
+    httpd_resp_sendstr(req, s ? s : "{}");
     free(s);
     cJSON_Delete(root);
     return ESP_OK;
 }
 
-// 括号嵌套深度预检：cJSON 递归下降，深嵌套会撑爆 httpd 8KB 栈。
-// 请求体很小，正常配置远达不到；超过限制直接拒绝。
-static bool json_depth_ok(const char *s, int max_depth)
-{
-    int depth = 0;
-    bool in_str = false, esc = false;
-    for (const char *p = s; *p; p++) {
-        char c = *p;
-        if (in_str) {
-            if (esc) { esc = false; }
-            else if (c == '\\') { esc = true; }
-            else if (c == '"') { in_str = false; }
-            continue;
-        }
-        if (c == '"') { in_str = true; }
-        else if (c == '{' || c == '[') { if (++depth > max_depth) return false; }
-        else if (c == '}' || c == ']') { if (depth > 0) depth--; }
-    }
-    return true;
-}
+// 取对象字段的四态结果
+typedef enum { FIELD_ABSENT = 0, FIELD_OK, FIELD_BADTYPE, FIELD_TOOLONG } field_res_t;
 
-// 取对象字段的三态结果
-typedef enum { FIELD_ABSENT = 0, FIELD_OK, FIELD_BADTYPE } field_res_t;
-
-// 仅当字段存在且为字符串时拷贝。
-// 返回 FIELD_ABSENT=字段未提供（dst 不动）；FIELD_OK=已拷贝；FIELD_BADTYPE=存在但非字符串。
+// 仅当字段存在且为字符串、且未超出目标缓冲容量时拷贝（拒绝静默截断）。
 static field_res_t get_str_field(cJSON *root, const char *key, char *dst, size_t dstsz)
 {
     cJSON *it = cJSON_GetObjectItem(root, key);
-    if (!it) return FIELD_ABSENT;                                 // 未提供
-    if (!cJSON_IsString(it) || !it->valuestring) return FIELD_BADTYPE;  // 类型错误
+    if (!it) return FIELD_ABSENT;
+    if (!cJSON_IsString(it) || !it->valuestring) return FIELD_BADTYPE;
+    if (strlen(it->valuestring) >= dstsz) return FIELD_TOOLONG;
     strncpy(dst, it->valuestring, dstsz - 1);
     dst[dstsz - 1] = 0;
     return FIELD_OK;
@@ -1038,17 +1311,7 @@ static esp_err_t api_net_post(httpd_req_t *req)
 {
     ui_touch();   // 唤醒 OLED
     char body[512];
-    int total = req->content_len < (int)sizeof(body) - 1 ? req->content_len : (int)sizeof(body) - 1;
-    if (total <= 0) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body"); return ESP_FAIL; }
-    int r = httpd_req_recv(req, body, total);
-    if (r <= 0) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body"); return ESP_FAIL; }
-    body[r] = 0;
-
-    // 深嵌套防护（cJSON 递归解析栈溢出）
-    if (!json_depth_ok(body, 8)) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json too deep");
-        return ESP_FAIL;
-    }
+    if (!read_json_body_exact(req, body, sizeof(body))) return ESP_FAIL;
 
     cJSON *root = cJSON_Parse(body);
     if (!root) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad json"); return ESP_FAIL; }
@@ -1060,44 +1323,52 @@ static esp_err_t api_net_post(httpd_req_t *req)
     strncpy(old_ssid, c.sta_ssid, sizeof(old_ssid) - 1);
     old_ssid[sizeof(old_ssid) - 1] = 0;
 
-    bool type_ok = true;
-    // 普通字符串字段：ABSENT 保持旧值，BADTYPE 拒绝
-    if (get_str_field(root, "ssid", c.sta_ssid, sizeof(c.sta_ssid)) == FIELD_BADTYPE) type_ok = false;
-    if (get_str_field(root, "staticIp", c.static_ip, sizeof(c.static_ip)) == FIELD_BADTYPE) type_ok = false;
-    if (get_str_field(root, "gateway", c.gateway, sizeof(c.gateway)) == FIELD_BADTYPE) type_ok = false;
-    if (get_str_field(root, "netmask", c.netmask, sizeof(c.netmask)) == FIELD_BADTYPE) type_ok = false;
+    bool field_ok = true;
+    const char *field_err = "bad field type";
+    // 普通字符串字段：ABSENT 保持旧值，BADTYPE/TOOLONG 拒绝
+    field_res_t fr;
+    if ((fr = get_str_field(root, "ssid", c.sta_ssid, sizeof(c.sta_ssid))) != FIELD_ABSENT && fr != FIELD_OK) {
+        field_ok = false; field_err = (fr == FIELD_TOOLONG) ? "ssid too long" : "bad field type";
+    }
+    if (field_ok && (fr = get_str_field(root, "staticIp", c.static_ip, sizeof(c.static_ip))) != FIELD_ABSENT && fr != FIELD_OK) {
+        field_ok = false; field_err = (fr == FIELD_TOOLONG) ? "staticIp too long" : "bad field type";
+    }
+    if (field_ok && (fr = get_str_field(root, "gateway", c.gateway, sizeof(c.gateway))) != FIELD_ABSENT && fr != FIELD_OK) {
+        field_ok = false; field_err = (fr == FIELD_TOOLONG) ? "gateway too long" : "bad field type";
+    }
+    if (field_ok && (fr = get_str_field(root, "netmask", c.netmask, sizeof(c.netmask))) != FIELD_ABSENT && fr != FIELD_OK) {
+        field_ok = false; field_err = (fr == FIELD_TOOLONG) ? "netmask too long" : "bad field type";
+    }
 
     // 密码语义：提供且非空 → 更新；显式空串 → 清空密码（支持开放网络）；
     // 未提供 → 若 SSID 变了则清空（避免沿用上一网络的密码），SSID 未变才保留旧密码。
     char tmp_pass[65] = {0};   // 必须初始化：ABSENT 时不写入，读它会是栈残留
     field_res_t pr = get_str_field(root, "password", tmp_pass, sizeof(tmp_pass));
-    if (pr == FIELD_BADTYPE) {
-        type_ok = false;
-    } else if (pr == FIELD_OK) {
-        // 提供（含空串）：空串=清除密码（开放网/重设）
+    if (field_ok && pr != FIELD_ABSENT && pr != FIELD_OK) {
+        field_ok = false; field_err = (pr == FIELD_TOOLONG) ? "password too long" : "bad field type";
+    } else if (field_ok && pr == FIELD_OK) {
         strncpy(c.sta_pass, tmp_pass, sizeof(c.sta_pass) - 1);
         c.sta_pass[sizeof(c.sta_pass) - 1] = 0;
-    } else {
-        // 未提供：SSID 改变则清空旧密码，否则保留
+    } else if (field_ok) {
         if (strncmp(old_ssid, c.sta_ssid, sizeof(old_ssid)) != 0) {
             c.sta_pass[0] = 0;
         }
     }
 
     cJSON *it = cJSON_GetObjectItem(root, "useStatic");
-    if (it) {
-        if (!cJSON_IsBool(it)) type_ok = false;
+    if (field_ok && it) {
+        if (!cJSON_IsBool(it)) field_ok = false;
         else c.use_static = cJSON_IsTrue(it);
     }
     it = cJSON_GetObjectItem(root, "offline");
-    if (it) {
-        if (!cJSON_IsBool(it)) type_ok = false;
+    if (field_ok && it) {
+        if (!cJSON_IsBool(it)) field_ok = false;
         else c.offline = cJSON_IsTrue(it);
     }
     cJSON_Delete(root);
 
-    if (!type_ok) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad field type");
+    if (!field_ok) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, field_err);
         return ESP_FAIL;
     }
 
@@ -1114,9 +1385,12 @@ static esp_err_t api_net_post(httpd_req_t *req)
         }
     }
 
-    bool ok = wifi_mgr_set_cfg(&c);
+    if (!wifi_mgr_set_cfg(&c)) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "netcfg save failed");
+        return ESP_FAIL;
+    }
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
 
@@ -1184,7 +1458,19 @@ static esp_err_t api_ota_get(httpd_req_t *req)
 
 static esp_err_t api_ota_post(httpd_req_t *req)
 {
-    if (req->content_len <= 0) {
+    // 强制校验 Content-Type 与自定义头，阻断跨站 fetch(mode:"no-cors") 等简单请求静默刷机
+    char ctype[64] = {0};
+    if (httpd_req_get_hdr_value_str(req, "Content-Type", ctype, sizeof(ctype)) != ESP_OK ||
+        !is_octet_stream_ctype(ctype)) {
+        return send_ota_err(req, "403 Forbidden", "Content-Type must be application/octet-stream");
+    }
+    char ota_hdr[16] = {0};
+    if (httpd_req_get_hdr_value_str(req, "X-Lampas-OTA", ota_hdr, sizeof(ota_hdr)) != ESP_OK ||
+        strcmp(ota_hdr, "1") != 0) {
+        return send_ota_err(req, "403 Forbidden", "missing X-Lampas-OTA header");
+    }
+
+    if (req->content_len == 0) {
         return send_ota_err(req, "400 Bad Request", "empty body (Content-Length required)");
     }
 
@@ -1275,13 +1561,13 @@ static esp_err_t css_handler(httpd_req_t *req)
 }
 
 // ---------- 注册 ----------
-void http_server_start(void)
+bool http_server_start(void)
 {
     s_ws_lock = xSemaphoreCreateMutex();
     if (!s_ws_lock) {
         // WS 客户端表需要锁保护；没有锁宁可不启动 HTTP，也不要带着竞态跑
         ESP_LOGE(TAG, "ws mutex create failed, HTTP server not started");
-        return;
+        return false;
     }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_open_sockets = 7;
@@ -1294,7 +1580,11 @@ void http_server_start(void)
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.close_fn = ws_close_fn;   // 连接关闭回调：清理 WS 表并关闭 socket
 
-    ESP_ERROR_CHECK(httpd_start(&s_server, &config));
+    esp_err_t err = httpd_start(&s_server, &config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
+        return false;
+    }
 
     httpd_uri_t state_uri = { .uri="/api/state", .method=HTTP_GET, .handler=api_state_get };
     httpd_uri_t lamp_uri  = { .uri="/api/lamp",  .method=HTTP_POST, .handler=api_lamp_post };
@@ -1367,4 +1657,5 @@ void http_server_start(void)
     captive_portal_init(s_server);
 
     ESP_LOGI(TAG, "HTTP server started on :80");
+    return true;
 }

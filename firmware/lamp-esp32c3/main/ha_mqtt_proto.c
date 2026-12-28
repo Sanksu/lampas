@@ -54,21 +54,46 @@ void ha_yw_to_bri_mireds(uint8_t y, uint8_t w, uint8_t *out_bri, uint16_t *out_m
     *out_mireds = (uint16_t)clamp_i(m, HA_MIREDS_MIN, HA_MIREDS_MAX);
 }
 
-// 在有限长度 JSON 缓冲区内查找 "key" 后的冒号并跳过空白，返回值的起始指针
+// 跳过一个 JSON 字符串（调用时 json[pos] == '"'），返回闭合引号后的下标；未闭合返回 len
+static size_t skip_json_str(const char *json, size_t len, size_t pos)
+{
+    pos++;
+    bool esc = false;
+    while (pos < len) {
+        char c = json[pos++];
+        if (esc) { esc = false; continue; }
+        if (c == '\\') { esc = true; continue; }
+        if (c == '"') return pos;
+    }
+    return len;
+}
+
+// 在有限长度 JSON 对象顶层查找 "key" 后的冒号并跳过空白，跳过嵌套字符串值避免误匹配
 static const char *find_json_val(const char *json, size_t len, const char *key)
 {
     size_t klen = strlen(key);
-    for (size_t i = 0; i + klen + 2 < len; i++) {
-        if (json[i] != '"') continue;
-        if (memcmp(&json[i + 1], key, klen) == 0 && json[i + 1 + klen] == '"') {
-            size_t j = i + klen + 2;
+    int depth = 0;
+    for (size_t i = 0; i < len; ) {
+        char c = json[i];
+        if (c == '{' || c == '[') { depth++; i++; continue; }
+        if (c == '}' || c == ']') { if (depth > 0) depth--; i++; continue; }
+        if (c != '"') { i++; continue; }
+
+        size_t str_end = skip_json_str(json, len, i);
+        size_t content_len = (str_end > i + 1u && json[str_end - 1u] == '"')
+                                 ? (str_end - i - 2u) : 0u;
+        size_t j = str_end;
+        while (j < len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) j++;
+        if (depth == 1 && j < len && json[j] == ':') {
+            j++;
             while (j < len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) j++;
-            if (j < len && json[j] == ':') {
-                j++;
-                while (j < len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) j++;
-                if (j < len) return &json[j];
+            if (content_len == klen && memcmp(&json[i + 1], key, klen) == 0) {
+                return (j < len) ? &json[j] : NULL;
             }
+            i = j;
+            continue;
         }
+        i = str_end;
     }
     return NULL;
 }
@@ -80,6 +105,13 @@ static bool parse_uint_at(const char *p, const char *end, int *out_val)
     while (p < end && *p >= '0' && *p <= '9') {
         if (v < 100000) v = v * 10 + (*p - '0');
         p++;
+    }
+    // 校验数字后必须是 JSON 分隔符/空白或结尾，拒绝 50abc 等非法值
+    if (p < end) {
+        char tail = *p;
+        if (tail != ',' && tail != '}' && tail != ' ' && tail != '\t' && tail != '\r' && tail != '\n') {
+            return false;
+        }
     }
     *out_val = v;
     return true;
@@ -140,4 +172,43 @@ int ha_mqtt_format_ch_state(char *buf, size_t n, bool lit, uint8_t pct)
     if (pct > 100) pct = 100;
     return snprintf(buf, n, "{\"state\":\"%s\",\"brightness\":%u}",
                     lit ? "ON" : "OFF", (unsigned)(lit ? pct : 0));
+}
+
+bool ha_mqtt_host_valid(const char *host)
+{
+    if (!host) return false;
+    if (host[0] == '\0') return true;
+    size_t len = strlen(host);
+    if (len > 63u) return false;
+    if (host[0] == '.' || host[0] == '-' || host[len - 1u] == '.' || host[len - 1u] == '-') {
+        return false;
+    }
+    bool prev_dot = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)host[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok) return false;
+        if (c == '.' && prev_dot) return false;
+        prev_dot = (c == '.');
+    }
+    return true;
+}
+
+bool ha_mqtt_prefix_valid(const char *prefix)
+{
+    if (!prefix) return false;
+    if (prefix[0] == '\0') return true;
+    size_t len = strlen(prefix);
+    if (len > 31u) return false;
+    if (prefix[0] == '/' || prefix[len - 1u] == '/') return false;
+    bool prev_slash = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)prefix[i];
+        if (c < 0x21u || c > 0x7Eu) return false;
+        if (c == '+' || c == '#') return false;
+        if (c == '/' && prev_slash) return false;
+        prev_slash = (c == '/');
+    }
+    return true;
 }

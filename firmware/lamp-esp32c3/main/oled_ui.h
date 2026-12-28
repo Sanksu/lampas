@@ -14,7 +14,7 @@
 // 硬件对比度档位（SSD1306 0x81 命令 0..255）
 #define OLED_UI_CONTRAST_ON   0x90
 #define OLED_UI_CONTRAST_OFF  0x26
-#define OLED_UI_CONTRAST_DIM  0x14   // 息屏前 5s 预变暗预告档
+#define OLED_UI_CONTRAST_DIM  0x14   // 息屏前预变暗预告档（sleep>=10s 时提前 3s，否则 1.5s）
 
 // 开屏动画风格
 typedef enum {
@@ -35,7 +35,7 @@ typedef struct {
     bool    ble_pairing;      // 无线旋钮配对窗口中（顶栏闪烁蓝牙标识）
     bool    master;           // 总开关
     bool    lamp_swap;        // 通道 Y/W 标签互换（false: 0=Y 1=W；true: 0=W 1=Y）
-    bool    idle_dim;         // 空闲 25~30s 息屏前预变暗预告
+    bool    idle_dim;         // 息屏前预变暗预告（sleep>=10s 时提前 3s，否则 1.5s）
     bool    ota_active;       // OTA 固件升级进行中（全屏进度页，防误拔电）
     uint8_t ota_pct;          // OTA 进度 0..100
     uint8_t boot_style;       // 开屏动画风格（oled_boot_style_t）

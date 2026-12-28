@@ -28,7 +28,23 @@ static const char *TAG = "ui";
 
 static bool s_oled_ok = false;
 static bool s_ec11_ok = false;
-static volatile int64_t s_last_activity_us = 0;
+static portMUX_TYPE s_activity_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t s_last_activity_us = 0;
+
+static void set_last_activity_us(int64_t us)
+{
+    portENTER_CRITICAL(&s_activity_mux);
+    s_last_activity_us = us;
+    portEXIT_CRITICAL(&s_activity_mux);
+}
+
+static int64_t get_last_activity_us(void)
+{
+    portENTER_CRITICAL(&s_activity_mux);
+    int64_t us = s_last_activity_us;
+    portEXIT_CRITICAL(&s_activity_mux);
+    return us;
+}
 
 // 设备名缓存：NVS 读取较慢，只在启动/改名后重读
 static char s_devname[24];
@@ -48,7 +64,7 @@ bool ui_boot_key_held(void) { return ec11_boot_key_held(); }
 
 void ui_touch(void)
 {
-    s_last_activity_us = esp_timer_get_time();
+    set_last_activity_us(esp_timer_get_time());
 }
 
 void ui_devname_changed(void)
@@ -84,8 +100,7 @@ static void build_model(oled_ui_model_t *m)
 
     memset(m, 0, sizeof(*m));
     strncpy(m->dev_name, s_devname, sizeof(m->dev_name) - 1);
-    const char *ap = wifi_mgr_ap_ssid();
-    if (ap) strncpy(m->ap_ssid, ap, sizeof(m->ap_ssid) - 1);
+    wifi_mgr_get_ap_ssid(m->ap_ssid, sizeof(m->ap_ssid));
 
     m->config_page   = wifi_mgr_config_page();
     m->sta_connected = wifi_mgr_sta_connected();
@@ -102,7 +117,7 @@ static void build_model(oled_ui_model_t *m)
     if (sleep_sec > 0) {
         int64_t sleep_us = (int64_t)sleep_sec * 1000000LL;
         int64_t dim_lead = (sleep_sec >= 10) ? 3000000LL : 1500000LL;
-        int64_t idle     = esp_timer_get_time() - s_last_activity_us;
+        int64_t idle     = esp_timer_get_time() - get_last_activity_us();
         m->idle_dim      = (idle >= (sleep_us - dim_lead) && idle <= sleep_us);
     } else {
         m->idle_dim      = false;
@@ -243,7 +258,7 @@ static void ui_task(void *arg)
 
         // 2) 空闲休眠 / 唤醒状态切换（OTA 期间常亮显示进度）
         int64_t now_us = esp_timer_get_time();
-        int64_t idle = now_us - s_last_activity_us;
+        int64_t idle = now_us - get_last_activity_us();
         uint16_t sleep_sec = app_state_get_oled_sleep_sec();
         bool want_sleep = !ota_active && (sleep_sec > 0) && (idle > (int64_t)sleep_sec * 1000000LL);
         bool force_flush = false;
@@ -307,7 +322,7 @@ static void ui_task(void *arg)
 
             oled_ui_phase_t prev_phase = s_ui.phase;
             oled_ui_tick(&s_ui, &model, dt);
-            // 开屏动画结束刚切入主页时重置空闲计时，保证完整显示 5s 后再熄屏
+            // 开屏动画结束刚切入主页时重置空闲计时，保证完整显示设定时长（默认 15s）后再熄屏
             if (prev_phase == OLED_UI_PHASE_BOOT && s_ui.phase == OLED_UI_PHASE_ACTIVE) {
                 ui_touch();
             }
@@ -339,7 +354,7 @@ static void ui_task(void *arg)
 
 void ui_start(void)
 {
-    s_last_activity_us = esp_timer_get_time();
+    set_last_activity_us(esp_timer_get_time());
     if (xTaskCreate(ui_task, "ui", 4096, NULL, 12, NULL) != pdPASS) {
         // 失败只影响 OLED/旋钮，灯与网络仍工作；但必须留下日志，否则"UI 没反应"无从排查
         ESP_LOGE(TAG, "ui task create failed (OLED/EC11 unavailable)");

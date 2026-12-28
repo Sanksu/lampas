@@ -13,6 +13,7 @@ size_t dns_build_a_answer(const uint8_t *query, size_t query_len,
     if (!query || !ip || !answer) return 0;
     if (query_len < DNS_HDR_LEN) return 0;
     if (query[2] & 0x80) return 0;                 // QR=1：这本身就是应答，不再应答
+    if (query[2] & 0x78) return 0;                 // 仅应答标准查询 (opcode == 0)
     if (answer_cap < DNS_ANSWER_EXTRA) return 0;
     if (query_len > answer_cap - DNS_ANSWER_EXTRA) return 0;   // 放不下就丢弃，避免写越界
     if (query[4] != 0 || query[5] != 1) return 0;  // 只处理恰好一个问题的查询

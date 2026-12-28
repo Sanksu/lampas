@@ -21,6 +21,7 @@ static const char *TAG = "ble_rem";
 
 static ble_remote_rx_t s_rx;
 static SemaphoreHandle_t s_lock = NULL;
+static uint32_t s_pair_seq = 0;   // 单调配对成功计数（支持已绑定设备重复配对提示）
 static int s_preset_cursor = 0;
 static int s_last_single_ch = 0; // 记忆上次选中的单路 (0 或 1)，供单/双路切换恢复
 static dim_stepper_t s_rot_stepper;
@@ -275,18 +276,28 @@ static int on_gap_event(struct ble_gap_event *ev, void *arg)
         ble_remote_frame_t frame;
         uint32_t ids[BLE_REMOTE_MAX_BOUND] = {0};
         size_t n_ids = 0;
+        bool save_ok = true;
         lock();
+        ble_remote_rx_t prev = s_rx;
         ble_remote_res_t res = ble_remote_rx_process(&s_rx, mfg, mfg_len, now_ms(), &frame);
         if (res == BLE_REMOTE_RES_PAIRED) {
             n_ids = ble_remote_rx_get_ids(&s_rx, ids, BLE_REMOTE_MAX_BOUND);
+            // 与 NVS 写入同锁串行化，避免与并发解绑产生 RAM/NVS 分裂或旧快照覆盖
+            save_ok = app_state_set_remote_ids(ids, (int)n_ids);
+            if (!save_ok) s_rx = prev;
+            else s_pair_seq++;
         }
         unlock();
 
         if (res == BLE_REMOTE_RES_PAIRED) {
-            app_state_set_remote_ids(ids, (int)n_ids);
-            ui_touch();
-            ESP_LOGI(TAG, "paired remote 0x%08lX (seq=%u, total=%u)",
-                     (unsigned long)frame.dev_id, (unsigned)frame.seq, (unsigned)n_ids);
+            if (save_ok) {
+                ui_touch();
+                ESP_LOGI(TAG, "paired remote 0x%08lX (seq=%u, total=%u)",
+                         (unsigned long)frame.dev_id, (unsigned)frame.seq, (unsigned)n_ids);
+            } else {
+                ESP_LOGE(TAG, "pair save failed for 0x%08lX (rolled back)",
+                         (unsigned long)frame.dev_id);
+            }
         } else if (res == BLE_REMOTE_RES_FULL) {
             ESP_LOGW(TAG, "pair rejected for 0x%08lX: bound list full (%u)",
                      (unsigned long)frame.dev_id, (unsigned)BLE_REMOTE_MAX_BOUND);
@@ -302,8 +313,17 @@ static int on_gap_event(struct ble_gap_event *ev, void *arg)
     return 0;
 }
 
+static bool is_paused_locked(void)
+{
+    lock();
+    bool p = s_paused;
+    unlock();
+    return p;
+}
+
 static void start_passive_scan(void)
 {
+    if (is_paused_locked()) return;
     struct ble_gap_disc_params params = {0};
     params.passive = 1;            // 被动扫描：不发 SCAN_REQ，最小化对 Wi-Fi 的干扰
     params.filter_duplicates = 0;  // 必须关闭硬件去重，否则同 MAC 的新 seq 帧会被丢弃
@@ -314,8 +334,10 @@ static void start_passive_scan(void)
     if (rc != 0) {
         ESP_LOGW(TAG, "ble_gap_disc failed rc=%d", rc);
     } else {
-        ESP_LOGI(TAG, "BLE passive scan started (bound=%u)",
-                 (unsigned)ble_remote_rx_count(&s_rx));
+        lock();
+        size_t bound_n = ble_remote_rx_count(&s_rx);
+        unlock();
+        ESP_LOGI(TAG, "BLE passive scan started (bound=%u)", (unsigned)bound_n);
     }
 }
 
@@ -348,6 +370,10 @@ void ble_remote_start(void)
 {
     dim_stepper_init(&s_rot_stepper);
     s_lock = xSemaphoreCreateMutex();
+    if (!s_lock) {
+        ESP_LOGE(TAG, "ble mutex create failed, wireless remote disabled");
+        return;
+    }
     uint32_t ids[BLE_REMOTE_MAX_BOUND] = {0};
     int n = app_state_get_remote_ids(ids, BLE_REMOTE_MAX_BOUND);
     ble_remote_rx_init_list(&s_rx, ids, (size_t)n);
@@ -390,6 +416,14 @@ int ble_remote_pairing_remain_sec(void)
     return r;
 }
 
+uint32_t ble_remote_pair_seq(void)
+{
+    lock();
+    uint32_t seq = s_pair_seq;
+    unlock();
+    return seq;
+}
+
 uint32_t ble_remote_bound_id(void)
 {
     lock();
@@ -406,33 +440,50 @@ size_t ble_remote_bound_ids(uint32_t *out, size_t max_count)
     return n;
 }
 
-bool ble_remote_unbind_id(uint32_t dev_id)
+ble_unbind_res_t ble_remote_unbind_id(uint32_t dev_id)
 {
-    uint32_t ids[BLE_REMOTE_MAX_BOUND] = {0};
-    size_t n = 0;
+    if (!s_lock) return BLE_UNBIND_ERR;
     lock();
-    bool removed = ble_remote_rx_unbind_id(&s_rx, dev_id);
-    if (removed) n = ble_remote_rx_get_ids(&s_rx, ids, BLE_REMOTE_MAX_BOUND);
+    ble_remote_rx_t tmp = s_rx;
+    if (!ble_remote_rx_unbind_id(&tmp, dev_id)) {
+        unlock();
+        return BLE_UNBIND_NOT_FOUND;
+    }
+    uint32_t ids[BLE_REMOTE_MAX_BOUND] = {0};
+    size_t n = ble_remote_rx_get_ids(&tmp, ids, BLE_REMOTE_MAX_BOUND);
+    bool ok = app_state_set_remote_ids(ids, (int)n);
+    if (ok) s_rx = tmp;
     unlock();
-    if (!removed) return false;
-    return app_state_set_remote_ids(ids, (int)n);
+    return ok ? BLE_UNBIND_OK : BLE_UNBIND_ERR;
 }
 
 bool ble_remote_unbind(void)
 {
-    if (!app_state_set_remote_ids(NULL, 0)) return false;
+    if (!s_lock) return false;
     lock();
-    ble_remote_rx_unbind(&s_rx);
+    bool ok = app_state_set_remote_ids(NULL, 0);
+    if (ok) ble_remote_rx_unbind(&s_rx);
     unlock();
-    ESP_LOGI(TAG, "all remotes unbound");
-    return true;
+    if (ok) ESP_LOGI(TAG, "all remotes unbound");
+    return ok;
+}
+
+bool ble_remote_set_bound_ids(const uint32_t *ids, size_t count)
+{
+    if (!s_lock) return false;
+    lock();
+    bool ok = app_state_set_remote_ids(ids, (int)count);
+    if (ok) ble_remote_rx_init_list(&s_rx, ids, count);
+    unlock();
+    if (ok) ESP_LOGI(TAG, "bound remotes replaced (%u)", (unsigned)count);
+    return ok;
 }
 
 void ble_remote_reload_bound(void)
 {
+    lock();
     uint32_t ids[BLE_REMOTE_MAX_BOUND] = {0};
     int n = app_state_get_remote_ids(ids, BLE_REMOTE_MAX_BOUND);
-    lock();
     ble_remote_rx_init_list(&s_rx, ids, (size_t)n);
     unlock();
     ESP_LOGI(TAG, "reloaded bound remotes (%d)", n);
@@ -441,7 +492,9 @@ void ble_remote_reload_bound(void)
 void ble_remote_set_paused(bool paused)
 {
 #if CONFIG_BT_ENABLED && CONFIG_BT_NIMBLE_ENABLED
+    lock();
     s_paused = paused;
+    unlock();
     if (!s_ble_synced) return;
     if (paused) {
         if (ble_gap_disc_active()) {
