@@ -61,6 +61,9 @@ WIFI_SCENARIOS = [
     ("s17", "wifi_mgr/S17 临时热点期间配网成功→1.5s 关热点→掉线 8 次重开"),
     ("s18", "wifi_mgr/S18 已配网+离线开启→上电行为照旧"),
     ("s19", "wifi_mgr/S19 已配网+离线开启+清除配网→热点关闭"),
+    ("s20", "wifi_mgr/S20 热点关闭态改 AP 名→重开 AP 同步下发新 SSID"),
+    ("s21", "wifi_mgr/S21 32 字节 STA SSID + 离线切回取消 reopen_ap_timer"),
+    ("s22", "wifi_mgr/S22 启动静态 IP 校验 + 空 SSID 恢复 DHCP"),
 ]
 
 
@@ -245,6 +248,26 @@ def main() -> int:
         "ota_validate",
         [MAIN / "ota_validate.c", TESTS / "test_ota_validate.c"],
     )
+
+    # 13) lampas_mcp (Python)
+    print("=== 运行 lampas_mcp ===")
+    mcp_proc = subprocess.run(
+        [sys.executable, str(TESTS / "test_lampas_mcp.py")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    for line in mcp_proc.stdout.splitlines():
+        print(line)
+        if re.match(r"^PASS\s", line):
+            total_pass += 1
+        elif re.match(r"^FAIL\s", line):
+            total_fail += 1
+    if mcp_proc.returncode != 0:
+        total_fail += 1
+    print()
 
     print(f"=== 结果: {total_pass} passed, {total_fail} failed ===")
     return 0 if total_fail == 0 else 1

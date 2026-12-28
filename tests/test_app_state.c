@@ -484,6 +484,57 @@ static void test_set_both_pct_atomic(void)
     app_state_set_change_cb(NULL);
 }
 
+// 17. R-06 / R-07 回归：关灯态 set_pct 同值必须能点亮；两路单关后 master 同步关闭；负数 boot_mode 防护
+static void test_pct_same_value_and_single_off_master(void)
+{
+    // R-06a: 总开关关着，通道 0 保留 100%，再调 set_pct(0, 100) 必须重新点亮
+    reset_all();
+    app_state_set_pct(0, 100);
+    app_state_set_pct(1, 0);
+    app_state_set_all(false);
+    s_cb_count = 0;
+    app_state_set_change_cb(count_cb);
+    CHECK(app_state_set_pct(0, 100) == true, "关灯态 set_pct(0,100) 同值仍返回 true");
+    app_state_t st = snap();
+    CHECK(st.master == true && st.lamp[0].on == true && st.lamp[0].pct == 100 && s_cb_count == 1,
+          "关灯态 set_pct(0,100) 成功点亮且回调 1 次（master=%d on=%d cb=%d）",
+          st.master, st.lamp[0].on, s_cb_count);
+    CHECK(st.lamp[1].on == false && st.lamp[1].pct == 0,
+          "另一路 pct==0 仍保持熄灭");
+
+    // R-06b: 总开关开着，通道 0 被单关 (on=0, pct=50)，再 set_pct(0, 50) 必须重新点亮该路
+    reset_all();
+    app_state_set_pct(0, 50);
+    app_state_set_pct(1, 40);
+    app_state_set_on(0, false);
+    CHECK(app_state_set_pct(0, 50) == true, "单路关态 set_pct(0,50) 同值仍返回 true");
+    st = snap();
+    CHECK(st.master == true && st.lamp[0].on == true && st.lamp[0].pct == 50,
+          "单路关态 set_pct(0,50) 成功点亮该路（on=%d pct=%d）", st.lamp[0].on, st.lamp[0].pct);
+
+    // R-07: 两路分别 set_on(i, false) 关闭后，master 必须同步变为 false（且保留 pct）
+    reset_all();
+    app_state_set_pct(0, 60);
+    app_state_set_pct(1, 40);
+    CHECK(app_state_set_on(0, false) == true, "单关通道 0 成功");
+    st = snap();
+    CHECK(st.master == true && !st.lamp[0].on && st.lamp[1].on,
+          "仅关通道 0 时总开关仍为 ON 且通道 1 保持点亮");
+    CHECK(app_state_set_on(1, false) == true, "单关通道 1 成功");
+    st = snap();
+    CHECK(st.master == false && !st.lamp[0].on && !st.lamp[1].on &&
+          st.lamp[0].pct == 60 && st.lamp[1].pct == 40,
+          "两路都单关后总开关同步关闭且保留亮度（master=%d pct=%d/%d）",
+          st.master, st.lamp[0].pct, st.lamp[1].pct);
+
+    // R-08: 负数枚举值调用 boot_mode 不应写入 0xFF
+    reset_all();
+    CHECK(app_state_set_boot_mode((app_boot_mode_t)-1) == true, "非法负数 boot_mode 被夹取保存");
+    CHECK(app_state_get_boot_mode() == BOOT_RESTORE, "非法负数 boot_mode 读回为 BOOT_RESTORE");
+
+    app_state_set_change_cb(NULL);
+}
+
 int main(void)
 {
     printf("=== app_state 状态机回归测试 ===\n\n");
@@ -504,6 +555,7 @@ int main(void)
     test_remote_id();
     test_persist_flush_soon();
     test_set_both_pct_atomic();
+    test_pct_same_value_and_single_off_master();
 
     printf("\n=== 结果: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

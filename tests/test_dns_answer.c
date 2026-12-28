@@ -102,6 +102,23 @@ static void test_qr_set(void)
     CHECK(n == 0, "QR=1 的报文不应答（实际返回 %u）", (unsigned)n);
 }
 
+// 非零 opcode（如 IQUERY/UPDATE）：不应答
+static void test_nonzero_opcode(void)
+{
+    uint8_t q[sizeof(k_query_a)];
+    uint8_t out[512];
+
+    memcpy(q, k_query_a, sizeof(q));
+    q[2] = 0x08;   // IQUERY (opcode=1)
+    size_t n = dns_build_a_answer(q, sizeof(q), k_ip, out, sizeof(out));
+    CHECK(n == 0, "IQUERY (opcode=1) 不应答（实际返回 %u）", (unsigned)n);
+
+    memcpy(q, k_query_a, sizeof(q));
+    q[2] = 0x28;   // UPDATE (opcode=5)
+    n = dns_build_a_answer(q, sizeof(q), k_ip, out, sizeof(out));
+    CHECK(n == 0, "UPDATE (opcode=5) 不应答（实际返回 %u）", (unsigned)n);
+}
+
 // 超长查询：丢弃且不写越界；恰好等于「缓冲-16」时仍正常应答
 static void test_length_limit(void)
 {
@@ -142,6 +159,7 @@ int main(void)
     test_a_query();
     test_aaaa_query();
     test_qr_set();
+    test_nonzero_opcode();
     test_length_limit();
 
     printf("--- dns_answer: %d passed, %d failed ---\n", g_pass, g_fail);

@@ -6,15 +6,20 @@
 #include <string.h>
 
 // ---------- 内存 NVS ----------
-#define MAX_ENTRIES 16
+#define MAX_ENTRIES 24
+#define MAX_HANDLES 8
+#define MAX_NS      16
 #define MAX_KEY     16
 #define MAX_VAL     512
 
+typedef enum { VAL_U8 = 1, VAL_STR, VAL_BLOB } val_type_t;
+
 typedef struct {
-    int  used;
-    char key[MAX_KEY];
-    int  is_blob;
-    size_t len;
+    int        used;
+    char       ns[MAX_NS];
+    char       key[MAX_KEY];
+    val_type_t type;
+    size_t     len;
     union {
         uint8_t u8;
         char    str[MAX_VAL];
@@ -22,7 +27,14 @@ typedef struct {
     } v;
 } entry_t;
 
-static entry_t s_entries[MAX_ENTRIES];
+typedef struct {
+    int             used;
+    char            ns[MAX_NS];
+    nvs_open_mode_t mode;
+} handle_t;
+
+static entry_t  s_entries[MAX_ENTRIES];
+static handle_t s_handles[MAX_HANDLES];
 
 // 失败注入与写盘计数（供测试验证 5 秒合并与退避重试）
 static int s_fail_next = 0;
@@ -32,6 +44,7 @@ static int s_blob_attempt_count = 0;
 void nvs_stub_reset(void)
 {
     memset(s_entries, 0, sizeof(s_entries));
+    memset(s_handles, 0, sizeof(s_handles));
     s_fail_next = 0;
     s_blob_write_count = 0;
     s_blob_attempt_count = 0;
@@ -49,60 +62,100 @@ static int take_fail(void)
     return 0;
 }
 
+static handle_t *get_handle(nvs_handle_t h)
+{
+    if (h == 0 || h > MAX_HANDLES) return NULL;
+    handle_t *hd = &s_handles[h - 1];
+    return hd->used ? hd : NULL;
+}
+
 esp_err_t nvs_open(const char *ns, nvs_open_mode_t mode, nvs_handle_t *out)
 {
-    (void)ns; (void)mode;
-    if (out) *out = 1;
-    return ESP_OK;
+    if (!ns || !ns[0] || strlen(ns) >= MAX_NS || !out) return ESP_FAIL;
+    for (int i = 0; i < MAX_HANDLES; i++) {
+        if (!s_handles[i].used) {
+            s_handles[i].used = 1;
+            strncpy(s_handles[i].ns, ns, MAX_NS - 1);
+            s_handles[i].ns[MAX_NS - 1] = '\0';
+            s_handles[i].mode = mode;
+            *out = (nvs_handle_t)(i + 1);
+            return ESP_OK;
+        }
+    }
+    return ESP_FAIL;
 }
 
-void nvs_close(nvs_handle_t h) { (void)h; }
-
-static entry_t *find(const char *key)
+void nvs_close(nvs_handle_t h)
 {
-    for (int i = 0; i < MAX_ENTRIES; i++)
-        if (s_entries[i].used && strcmp(s_entries[i].key, key) == 0) return &s_entries[i];
-    return NULL;
+    handle_t *hd = get_handle(h);
+    if (hd) hd->used = 0;
 }
 
-static entry_t *find_or_new(const char *key)
+static entry_t *find(const char *ns, const char *key)
 {
-    entry_t *e = find(key);
-    if (e) return e;
     for (int i = 0; i < MAX_ENTRIES; i++) {
-        if (!s_entries[i].used) {
-            s_entries[i].used = 1;
-            strncpy(s_entries[i].key, key, MAX_KEY - 1);
-            s_entries[i].key[MAX_KEY - 1] = 0;
+        if (s_entries[i].used &&
+            strcmp(s_entries[i].ns, ns) == 0 &&
+            strcmp(s_entries[i].key, key) == 0) {
             return &s_entries[i];
         }
     }
     return NULL;
 }
 
+static entry_t *find_or_new(const char *ns, const char *key)
+{
+    entry_t *e = find(ns, key);
+    if (e) return e;
+    for (int i = 0; i < MAX_ENTRIES; i++) {
+        if (!s_entries[i].used) {
+            s_entries[i].used = 1;
+            strncpy(s_entries[i].ns, ns, MAX_NS - 1);
+            s_entries[i].ns[MAX_NS - 1] = '\0';
+            strncpy(s_entries[i].key, key, MAX_KEY - 1);
+            s_entries[i].key[MAX_KEY - 1] = '\0';
+            return &s_entries[i];
+        }
+    }
+    return NULL;
+}
+
+static esp_err_t check_key(const char *key)
+{
+    if (!key || !key[0]) return ESP_FAIL;
+    if (strlen(key) >= MAX_KEY) return ESP_ERR_NVS_KEY_TOO_LONG;
+    return ESP_OK;
+}
+
 esp_err_t nvs_get_u8(nvs_handle_t h, const char *key, uint8_t *out)
 {
-    (void)h;
-    entry_t *e = find(key);
-    if (!e || e->is_blob) return ESP_ERR_NVS_NOT_FOUND;
+    handle_t *hd = get_handle(h);
+    if (!hd || check_key(key) != ESP_OK || !out) return ESP_FAIL;
+    entry_t *e = find(hd->ns, key);
+    if (!e || e->type != VAL_U8) return ESP_ERR_NVS_NOT_FOUND;
     *out = e->v.u8;
     return ESP_OK;
 }
 
 esp_err_t nvs_set_u8(nvs_handle_t h, const char *key, uint8_t v)
 {
-    (void)h;
-    entry_t *e = find_or_new(key);
+    handle_t *hd = get_handle(h);
+    if (!hd) return ESP_FAIL;
+    if (hd->mode == NVS_READONLY) return ESP_ERR_NVS_READ_ONLY;
+    esp_err_t ke = check_key(key);
+    if (ke != ESP_OK) return ke;
+    entry_t *e = find_or_new(hd->ns, key);
     if (!e) return ESP_FAIL;
-    e->is_blob = 0; e->len = 1; e->v.u8 = v;
+    e->type = VAL_U8; e->len = 1; e->v.u8 = v;
     return ESP_OK;
 }
 
 esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len)
 {
-    (void)h;
-    entry_t *e = find(key);
-    if (!e || e->is_blob) return ESP_ERR_NVS_NOT_FOUND;
+    handle_t *hd = get_handle(h);
+    if (!hd || check_key(key) != ESP_OK || !len) return ESP_FAIL;
+    entry_t *e = find(hd->ns, key);
+    if (!e || e->type != VAL_STR) return ESP_ERR_NVS_NOT_FOUND;
     size_t need = strlen(e->v.str) + 1;
     if (!out) { *len = need; return ESP_OK; }
     if (*len < need) return ESP_FAIL;
@@ -113,10 +166,14 @@ esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len)
 
 esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *v)
 {
-    (void)h;
-    entry_t *e = find_or_new(key);
+    handle_t *hd = get_handle(h);
+    if (!hd || !v) return ESP_FAIL;
+    if (hd->mode == NVS_READONLY) return ESP_ERR_NVS_READ_ONLY;
+    esp_err_t ke = check_key(key);
+    if (ke != ESP_OK) return ke;
+    entry_t *e = find_or_new(hd->ns, key);
     if (!e) return ESP_FAIL;
-    e->is_blob = 0;
+    e->type = VAL_STR;
     strncpy(e->v.str, v, MAX_VAL - 1);
     e->v.str[MAX_VAL - 1] = 0;
     e->len = strlen(e->v.str) + 1;
@@ -125,9 +182,10 @@ esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *v)
 
 esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
 {
-    (void)h;
-    entry_t *e = find(key);
-    if (!e || !e->is_blob) return ESP_ERR_NVS_NOT_FOUND;
+    handle_t *hd = get_handle(h);
+    if (!hd || check_key(key) != ESP_OK || !len) return ESP_FAIL;
+    entry_t *e = find(hd->ns, key);
+    if (!e || e->type != VAL_BLOB) return ESP_ERR_NVS_NOT_FOUND;
     if (!out) { *len = e->len; return ESP_OK; }
     if (*len < e->len) return ESP_FAIL;
     memcpy(out, e->v.blob, e->len);
@@ -137,12 +195,16 @@ esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
 
 esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *v, size_t len)
 {
-    (void)h;
+    handle_t *hd = get_handle(h);
+    if (!hd) return ESP_FAIL;
+    if (hd->mode == NVS_READONLY) return ESP_ERR_NVS_READ_ONLY;
+    esp_err_t ke = check_key(key);
+    if (ke != ESP_OK) return ke;
     s_blob_attempt_count++;
     if (take_fail()) return ESP_FAIL;
-    entry_t *e = find_or_new(key);
+    entry_t *e = find_or_new(hd->ns, key);
     if (!e || len > MAX_VAL) return ESP_FAIL;
-    e->is_blob = 1;
+    e->type = VAL_BLOB;
     memcpy(e->v.blob, v, len);
     e->len = len;
     s_blob_write_count++;
@@ -151,14 +213,24 @@ esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *v, size_t le
 
 esp_err_t nvs_erase_key(nvs_handle_t h, const char *key)
 {
-    (void)h;
-    entry_t *e = find(key);
+    handle_t *hd = get_handle(h);
+    if (!hd) return ESP_FAIL;
+    if (hd->mode == NVS_READONLY) return ESP_ERR_NVS_READ_ONLY;
+    esp_err_t ke = check_key(key);
+    if (ke != ESP_OK) return ke;
+    entry_t *e = find(hd->ns, key);
     if (!e) return ESP_ERR_NVS_NOT_FOUND;
     e->used = 0;
     return ESP_OK;
 }
 
-esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return take_fail() ? ESP_FAIL : ESP_OK; }
+esp_err_t nvs_commit(nvs_handle_t h)
+{
+    handle_t *hd = get_handle(h);
+    if (!hd) return ESP_FAIL;
+    if (hd->mode == NVS_READONLY) return ESP_ERR_NVS_READ_ONLY;
+    return take_fail() ? ESP_FAIL : ESP_OK;
+}
 
 // ---------- 假时钟 + 软件定时器 ----------
 #define MAX_TIMERS 16

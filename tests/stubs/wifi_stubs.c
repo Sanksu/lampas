@@ -39,6 +39,7 @@ static handler_t s_handlers[MAX_HANDLERS];
 
 static wifi_mode_t   s_mode = WIFI_MODE_NULL;
 static wifi_config_t s_sta_cfg;
+static wifi_config_t s_ap_cfg;
 static bool          s_sta_connected;   // 驱动视角
 static bool          s_attempting;      // 已发起连接、结果事件还没派发
 static bool          s_net_up = true;
@@ -53,6 +54,8 @@ static int s_connect_calls;
 static int s_disconnect_calls;
 static int s_disconnect_events;
 static int s_got_ip_events;
+static int s_dhcpc_start_calls;
+static bool s_dhcpc_enabled = true;
 
 // ---------- 事件队列 ----------
 static void ev_enqueue(esp_event_base_t base, int32_t id)
@@ -116,6 +119,7 @@ void wifi_stub_reset(void)
     s_ev_count = 0;
     s_mode = WIFI_MODE_NULL;
     memset(&s_sta_cfg, 0, sizeof(s_sta_cfg));
+    memset(&s_ap_cfg, 0, sizeof(s_ap_cfg));
     s_sta_connected = false;
     s_attempting = false;
     s_net_up = true;
@@ -125,6 +129,8 @@ void wifi_stub_reset(void)
     s_disconnect_calls = 0;
     s_disconnect_events = 0;
     s_got_ip_events = 0;
+    s_dhcpc_start_calls = 0;
+    s_dhcpc_enabled = true;
 }
 
 void wifi_stub_set_net_up(bool up) { s_net_up = up; }
@@ -147,6 +153,8 @@ int  wifi_stub_connect_calls(void) { return s_connect_calls; }
 int  wifi_stub_disconnect_calls(void) { return s_disconnect_calls; }
 int  wifi_stub_disconnect_events(void) { return s_disconnect_events; }
 int  wifi_stub_got_ip_events(void) { return s_got_ip_events; }
+int  wifi_stub_dhcpc_start_calls(void) { return s_dhcpc_start_calls; }
+bool wifi_stub_dhcpc_enabled(void) { return s_dhcpc_enabled; }
 bool wifi_stub_sta_connected(void) { return s_sta_connected; }
 wifi_mode_t wifi_stub_mode(void) { return s_mode; }
 bool wifi_stub_ap_enabled(void)
@@ -154,6 +162,7 @@ bool wifi_stub_ap_enabled(void)
     return s_mode == WIFI_MODE_AP || s_mode == WIFI_MODE_APSTA;
 }
 const char *wifi_stub_sta_ssid(void) { return (const char *)s_sta_cfg.sta.ssid; }
+const char *wifi_stub_ap_ssid(void)  { return (const char *)s_ap_cfg.ap.ssid; }
 
 // ---------- WiFi 驱动接口 ----------
 const char *WIFI_EVENT = "WIFI_EVENT";
@@ -166,7 +175,8 @@ esp_err_t esp_wifi_set_mode(wifi_mode_t mode) { s_mode = mode; return ESP_OK; }
 esp_err_t esp_wifi_set_config(wifi_interface_t interface, wifi_config_t *conf)
 {
     if (!conf) return ESP_FAIL;
-    if (interface == WIFI_IF_STA) s_sta_cfg = *conf;   // AP 配置对被测逻辑没有影响
+    if (interface == WIFI_IF_STA) s_sta_cfg = *conf;
+    else if (interface == WIFI_IF_AP) s_ap_cfg = *conf;
     return ESP_OK;
 }
 
@@ -221,8 +231,20 @@ esp_err_t esp_netif_init(void) { return ESP_OK; }
 esp_netif_t *esp_netif_create_default_wifi_sta(void) { return &s_netif_sta_obj; }
 esp_netif_t *esp_netif_create_default_wifi_ap(void) { return &s_netif_ap_obj; }
 
-esp_err_t esp_netif_dhcpc_start(esp_netif_t *netif) { (void)netif; return ESP_OK; }
-esp_err_t esp_netif_dhcpc_stop(esp_netif_t *netif) { (void)netif; return ESP_OK; }
+esp_err_t esp_netif_dhcpc_start(esp_netif_t *netif)
+{
+    (void)netif;
+    s_dhcpc_start_calls++;
+    if (s_dhcpc_enabled) return ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED;
+    s_dhcpc_enabled = true;
+    return ESP_OK;
+}
+esp_err_t esp_netif_dhcpc_stop(esp_netif_t *netif)
+{
+    (void)netif;
+    s_dhcpc_enabled = false;
+    return ESP_OK;
+}
 
 esp_err_t esp_netif_set_ip_info(esp_netif_t *netif, const esp_netif_ip_info_t *ip_info)
 {

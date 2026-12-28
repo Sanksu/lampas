@@ -2,4 +2,4 @@
 #pragma once
 
 // 与 main/Kconfig.projbuild 的默认值一致；WPA2 要求 8~63 位
-#define CONFIG_LAMP_AP_PASSWORD "change-me-please"
+#define CONFIG_LAMP_AP_PASSWORD "password"

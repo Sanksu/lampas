@@ -267,6 +267,39 @@ static void test_seq_dedup_and_wraparound(void)
     CHECK(ble_remote_rx_process(&rx, buf, sizeof(buf), 6500, &out) == BLE_REMOTE_RES_CMD
           && out.seq == 1,
           "静默超过 2 秒后遥控器重启 seq=1 自动重同步生效");
+
+    // R-05: 刚以 seq=1 配对完成后换电重启再发 seq=1：2 秒内忽略，>=2 秒必须重同步接受
+    ble_remote_rx_t rx2;
+    ble_remote_rx_init(&rx2, 0);
+    ble_remote_rx_start_pairing(&rx2, 1000, 30);
+    ble_remote_frame_t p_seq1 = { 0x12345678u, 1, BLE_REMOTE_CMD_PAIR, 0 };
+    ble_remote_encode(&p_seq1, buf);
+    CHECK(ble_remote_rx_process(&rx2, buf, sizeof(buf), 1100, &out) == BLE_REMOTE_RES_PAIRED,
+          "以 seq=1 完成配对");
+    ble_remote_frame_t c_seq1 = { 0x12345678u, 1, BLE_REMOTE_CMD_LONG_PRESS, 0 };
+    ble_remote_encode(&c_seq1, buf);
+    CHECK(ble_remote_rx_process(&rx2, buf, sizeof(buf), 2000, &out) == BLE_REMOTE_RES_IGNORE,
+          "seq=1 配对后 2 秒内同 seq=1 仍被去重忽略");
+    CHECK(ble_remote_rx_process(&rx2, buf, sizeof(buf), 3200, &out) == BLE_REMOTE_RES_CMD
+          && out.seq == 1 && out.cmd == BLE_REMOTE_CMD_LONG_PRESS,
+          "seq=1 配对后静默 >=2 秒，重启首帧 seq=1 自动重同步生效");
+
+    // 无符号差半窗口边界：diff == 0x8000u 拒收，diff == 0x7FFFu 接受
+    ble_remote_rx_t rx3;
+    ble_remote_rx_init(&rx3, 0xCAFE0001u);
+    ble_remote_frame_t fb = { 0xCAFE0001u, 1000, BLE_REMOTE_CMD_ROTATE, 1 };
+    ble_remote_encode(&fb, buf);
+    CHECK(ble_remote_rx_process(&rx3, buf, sizeof(buf), 1000, &out) == BLE_REMOTE_RES_CMD,
+          "半窗口边界基准帧 seq=1000 接受");
+    fb.seq = (uint16_t)(1000u + 0x8000u);
+    ble_remote_encode(&fb, buf);
+    CHECK(ble_remote_rx_process(&rx3, buf, sizeof(buf), 1100, &out) == BLE_REMOTE_RES_IGNORE,
+          "半窗口边界 diff=0x8000 被拒收");
+    fb.seq = (uint16_t)(1000u + 0x7FFFu);
+    ble_remote_encode(&fb, buf);
+    CHECK(ble_remote_rx_process(&rx3, buf, sizeof(buf), 1200, &out) == BLE_REMOTE_RES_CMD
+          && out.seq == (uint16_t)(1000u + 0x7FFFu),
+          "半窗口边界 diff=0x7FFF 被接受");
 }
 
 int main(void)

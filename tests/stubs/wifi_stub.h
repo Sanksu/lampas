@@ -23,7 +23,10 @@ int  wifi_stub_connect_calls(void);
 int  wifi_stub_disconnect_calls(void);
 int  wifi_stub_disconnect_events(void);   // 已派发的 DISCONNECTED 事件数
 int  wifi_stub_got_ip_events(void);       // 已派发的 GOT_IP 事件数
+int  wifi_stub_dhcpc_start_calls(void);
+bool wifi_stub_dhcpc_enabled(void);
 bool wifi_stub_sta_connected(void);       // 驱动视角的连接状态
 wifi_mode_t wifi_stub_mode(void);
 bool wifi_stub_ap_enabled(void);          // 当前 mode 是否包含 AP
 const char *wifi_stub_sta_ssid(void);
+const char *wifi_stub_ap_ssid(void);

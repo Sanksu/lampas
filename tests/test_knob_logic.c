@@ -109,6 +109,18 @@ static void test_press_rotate_and_sleep(void)
     // 休眠门控：松手后 100ms 仍保持活跃，200ms 后允许进入 Sleep
     CHECK(!knob_logic_can_sleep(&k, 1300), "刚松手 100ms 暂不休眠（留足 BLE 突发广播窗口）");
     CHECK(knob_logic_can_sleep(&k, 1450), "空闲超过 200ms 允许进入 CH592F 低功耗休眠");
+
+    // 独立聚合窗口：普通旋转 t=2000，紧接着按住旋转 t=2030，两者必须各自满 45ms 触发
+    knob_logic_on_step(&k, +1, 2000);
+    knob_logic_on_btn(&k, true, 2020, &act);
+    knob_logic_on_step(&k, +1, 2030);
+    CHECK(knob_logic_tick(&k, 2046, &act) && act.cmd == BLE_REMOTE_CMD_ROTATE && act.arg == 1,
+          "t=2046 普通旋转满 45ms 先触发，未被按住旋转抢占（cmd=0x%02X arg=%d）",
+          (unsigned)act.cmd, (int)act.arg);
+    CHECK(!knob_logic_tick(&k, 2070, &act), "t=2070 按住旋转未满 45ms 不提前触发");
+    CHECK(knob_logic_tick(&k, 2076, &act) && act.cmd == BLE_REMOTE_CMD_PRESS_ROTATE && act.arg == 1,
+          "t=2076 按住旋转独立满 45ms 后触发（cmd=0x%02X arg=%d）",
+          (unsigned)act.cmd, (int)act.arg);
 }
 
 int main(void)

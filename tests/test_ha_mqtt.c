@@ -64,6 +64,19 @@ static void test_json_cmd_parse(void)
     // 无关内容拒绝
     const char *s4 = "{\"foo\":\"bar\"}";
     CHECK(!ha_mqtt_parse_cmd(s4, strlen(s4), &c), "无合法字段 JSON 返回 false");
+
+    // 负例：字符串值内部伪造字段名不得被误解析
+    const char *s5 = "{\"msg\":\"\\\"brightness\\\":99,\\\"state\\\":\\\"ON\\\"\"}";
+    CHECK(!ha_mqtt_parse_cmd(s5, strlen(s5), &c), "字符串值内嵌的 brightness/state 不被误解析");
+
+    // 负例：数字后紧跟非法尾随字符必须拒绝
+    const char *s6 = "{\"brightness\":50abc}";
+    CHECK(!ha_mqtt_parse_cmd(s6, strlen(s6), &c), "数字尾随非法字符 50abc 被拒绝");
+
+    // 正例：转义引号字符串后紧跟的真实字段仍正常解析
+    const char *s7 = "{\"note\":\"a\\\"b\",\"brightness\":42}";
+    CHECK(ha_mqtt_parse_cmd(s7, strlen(s7), &c) && c.has_brightness && c.brightness == 42,
+          "转义引号后真实 brightness=42 正常解析");
 }
 
 static void test_state_format(void)
@@ -85,12 +98,37 @@ static void test_state_format(void)
           "单路状态 JSON 精确匹配（%s）", buf);
 }
 
+static void test_host_and_prefix_validation(void)
+{
+    CHECK(ha_mqtt_host_valid("") == true, "空 host 合法（停用态）");
+    CHECK(ha_mqtt_host_valid("192.168.1.10") == true, "IPv4 host 合法");
+    CHECK(ha_mqtt_host_valid("mqtt.local") == true, "域名 host 合法");
+    CHECK(ha_mqtt_host_valid("user@evil.com") == false, "含 @ 的 host 被拒绝（防 URI 注入）");
+    CHECK(ha_mqtt_host_valid("192.168.1.10/path") == false, "含 / 的 host 被拒绝");
+    CHECK(ha_mqtt_host_valid("192.168.1.10:1883#x") == false, "含 :/# 的 host 被拒绝");
+    CHECK(ha_mqtt_host_valid("bad host") == false, "含空格的 host 被拒绝");
+    CHECK(ha_mqtt_host_valid("a..b") == false, "含连续点号的 host 被拒绝");
+    CHECK(ha_mqtt_host_valid("-bad.local") == false, "前导连字符 host 被拒绝");
+
+    CHECK(ha_mqtt_prefix_valid("") == true, "空 prefix 合法（回落默认）");
+    CHECK(ha_mqtt_prefix_valid("homeassistant") == true, "默认 prefix 合法");
+    CHECK(ha_mqtt_prefix_valid("ha/home1") == true, "二级路径 prefix 合法");
+    CHECK(ha_mqtt_prefix_valid("#") == false, "含 # 通配符 prefix 被拒绝");
+    CHECK(ha_mqtt_prefix_valid("home/+/lamp") == false, "含 + 通配符 prefix 被拒绝");
+    CHECK(ha_mqtt_prefix_valid("/homeassistant") == false, "前导斜杠 prefix 被拒绝");
+    CHECK(ha_mqtt_prefix_valid("homeassistant/") == false, "尾随斜杠 prefix 被拒绝");
+    CHECK(ha_mqtt_prefix_valid("ha//bad") == false, "双斜杠 prefix 被拒绝");
+    CHECK(ha_mqtt_prefix_valid("ha bad") == false, "含空格 prefix 被拒绝");
+    CHECK(ha_mqtt_prefix_valid("01234567890123456789012345678901") == false, "32 字节超长 prefix 被拒绝");
+}
+
 int main(void)
 {
     printf("=== ha_mqtt_proto 主机测试 ===\n\n");
     test_mireds_conversion();
     test_json_cmd_parse();
     test_state_format();
+    test_host_and_prefix_validation();
     printf("\n=== 结果: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

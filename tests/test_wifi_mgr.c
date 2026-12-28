@@ -765,10 +765,148 @@ static void scenario_s19(void)
     CHECK(wifi_stub_ap_enabled() == false, "S19 过 5 分钟热点仍关闭");
 }
 
+// S20：热点关闭态修改 AP 名后，通过重连失败 8 次 / clear_cfg / set_cfg 重开 AP 时驱动收到新 SSID
+static void scenario_s20(void)
+{
+    printf("--- S20 热点关闭态改 AP 名 → 重开 AP 同步下发新 SSID ---\n");
+    boot_ex(false, false, "home");
+    CHECK(run_timer() == true, "S20 初始关热点定时器存在");
+    CHECK(wifi_stub_ap_enabled() == false, "S20 初始 AP 已关闭");
+
+    CHECK(wifi_mgr_set_ap_name("Lampas-NewName") == true, "S20 关闭态修改 AP 名成功");
+    CHECK(strcmp(wifi_mgr_ap_ssid(), "Lampas-NewName") == 0, "S20 内存 AP 名已更新");
+
+    // 路径 1：clear_cfg 重开 AP
+    CHECK(wifi_mgr_clear_cfg() == true, "S20 clear_cfg 成功");
+    wifi_stub_dispatch_all();
+    CHECK(wifi_stub_ap_enabled() == true, "S20 clear_cfg 后 AP 已重开");
+    CHECK(strcmp(wifi_stub_ap_ssid(), "Lampas-NewName") == 0,
+          "S20 clear_cfg 重开 AP 后驱动 SSID 同步为 Lampas-NewName（实际 '%s'）",
+          wifi_stub_ap_ssid());
+
+    // 路径 2：重新连上并关 AP → 再改名 → set_cfg 重开 AP
+    wifi_cfg_t cfg = {0};
+    strcpy(cfg.sta_ssid, "home2");
+    CHECK(wifi_mgr_set_cfg(&cfg) == true, "S20 重配 home2 成功");
+    wifi_stub_dispatch_all();
+    CHECK(run_timer() == true, "S20 连上 home2 后关 AP 定时器存在");
+    CHECK(wifi_stub_ap_enabled() == false, "S20 AP 再次关闭");
+    CHECK(wifi_mgr_set_ap_name("Lampas-SetCfg") == true, "S20 再次关闭态改名");
+    CHECK(wifi_mgr_set_cfg(&cfg) == true, "S20 set_cfg 重开 AP");
+    wifi_stub_dispatch_all();
+    CHECK(wifi_stub_ap_enabled() == true, "S20 set_cfg 后 AP 已重开");
+    CHECK(strcmp(wifi_stub_ap_ssid(), "Lampas-SetCfg") == 0,
+          "S20 set_cfg 重开 AP 后驱动 SSID 同步为 Lampas-SetCfg（实际 '%s'）",
+          wifi_stub_ap_ssid());
+
+    // 路径 3：连上并关 AP → 再改名 → 连续失败 8 次触发 reopen_ap_timer 重开 AP
+    // 注：set_cfg 主动断开会残留一次 1s 重连定时器，推完待执行定时器确保 AP 已关闭
+    for (int i = 0; i < 4 && wifi_stub_ap_enabled(); i++) {
+        if (!run_timer()) break;
+        wifi_stub_dispatch_all();
+    }
+    CHECK(wifi_stub_ap_enabled() == false, "S20 AP 第三次关闭");
+    CHECK(wifi_mgr_set_ap_name("Lampas-Reopen") == true, "S20 第三次关闭态改名");
+    wifi_stub_set_net_up(false);
+    wifi_stub_drop_link();
+    wifi_stub_dispatch_all();
+    for (int i = 0; i < 8; i++) {
+        run_timer();
+        wifi_stub_dispatch_all();
+    }
+    CHECK(wifi_stub_ap_enabled() == true, "S20 连续失败 8 次后 AP 重开");
+    CHECK(strcmp(wifi_stub_ap_ssid(), "Lampas-Reopen") == 0,
+          "S20 8 次失败重开 AP 后驱动 SSID 同步为 Lampas-Reopen（实际 '%s'）",
+          wifi_stub_ap_ssid());
+}
+
+// S21：32 字节满长 STA SSID 不被截断；8 次失败后的 reopen_ap_timer 在切离线时被取消
+static void scenario_s21(void)
+{
+    printf("--- S21 32 字节 STA SSID 保留 + 离线切回取消 reopen_ap_timer ---\n");
+    boot();
+    char ssid32[33];
+    memset(ssid32, 'A', 32);
+    ssid32[32] = '\0';
+    wifi_cfg_t cfg = {0};
+    memcpy(cfg.sta_ssid, ssid32, 33);
+    strcpy(cfg.sta_pass, "secret123");
+    CHECK(wifi_mgr_set_cfg(&cfg) == true, "S21 保存 32 字节 SSID 成功");
+    CHECK(memcmp(wifi_stub_sta_ssid(), ssid32, 32) == 0,
+          "S21 驱动收到完整 32 字节 STA SSID（实际长度 %u）",
+          (unsigned)strlen(wifi_stub_sta_ssid()));
+    wifi_stub_dispatch_all();
+    CHECK(run_timer() == true, "S21 连上后关 AP 定时器存在");
+    CHECK(wifi_stub_ap_enabled() == false, "S21 AP 已关闭");
+
+    // 触发连续 8 次失败，挂起 500ms 的 s_ap_reopen_timer（不推进定时器）
+    wifi_stub_set_net_up(false);
+    wifi_stub_drop_link();
+    wifi_stub_dispatch_all();
+    for (int i = 0; i < 7; i++) {
+        CHECK(run_timer() == true, "S21 第 %d 次重试定时器触发", i + 1);
+        wifi_stub_dispatch_all();
+    }
+    // 此时 fail_count == 8，s_ap_reopen_timer (500ms) 已挂起、AP 仍关闭
+    CHECK(wifi_stub_ap_enabled() == false, "S21 第 8 次失败瞬间 AP 尚未重开");
+
+    // 立刻切离线 + 空 SSID，s_ap_reopen_timer 必须被取消
+    wifi_cfg_t off = {0};
+    off.offline = true;
+    CHECK(wifi_mgr_set_cfg(&off) == true, "S21 切离线使用成功");
+    wifi_stub_dispatch_all();
+    // 推进超过 500ms，确认不会再重开热点
+    stub_time_advance_us(1000 * 1000);
+    while (run_timer()) wifi_stub_dispatch_all();
+    CHECK(wifi_stub_ap_enabled() == false, "S21 切离线后 s_ap_reopen_timer 已取消，热点保持关闭");
+}
+
+// S22：NVS 中损坏的静态 IP 上电忽略并保留 DHCP；静态 IP 配网后设空 SSID 恢复 DHCP
+static void scenario_s22(void)
+{
+    printf("--- S22 启动静态 IP 校验 + 空 SSID 恢复 DHCP ---\n");
+    wifi_stub_reset();
+    nvs_stub_reset();
+    stub_time_reset();
+    nvs_handle_t h;
+    if (nvs_open("netcfg", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "stat", 1);
+        nvs_set_str(h, "sip", "999.1.2.3");
+        nvs_set_str(h, "gw", "192.168.1.1");
+        nvs_set_str(h, "nm", "255.255.255.0");
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    stub_timer_set_pump(wifi_stub_dispatch_all);
+    wifi_mgr_set_boot_key_held(false);
+    wifi_mgr_init();
+    wifi_stub_dispatch_all();
+
+    char ip[16];
+    wifi_mgr_get_sta_ip(ip, (int)sizeof(ip));
+    CHECK(ip[0] == '\0', "S22 NVS 非法静态 IP 未写入 netif（实际 '%s'）", ip);
+    CHECK(wifi_stub_dhcpc_enabled() == true, "S22 NVS 非法静态 IP 回退保持 DHCP 开启");
+
+    // 正常设置静态 IP → 再传空 SSID，必须恢复 DHCP
+    wifi_cfg_t st = {0};
+    strcpy(st.sta_ssid, "home");
+    strcpy(st.sta_pass, "secret123");
+    st.use_static = true;
+    strcpy(st.static_ip, "192.168.1.50");
+    strcpy(st.gateway, "192.168.1.1");
+    strcpy(st.netmask, "255.255.255.0");
+    CHECK(wifi_mgr_set_cfg(&st) == true, "S22 设置合法静态 IP 成功");
+    CHECK(wifi_stub_dhcpc_enabled() == false, "S22 静态 IP 期间 DHCP 已停止");
+
+    wifi_cfg_t empty = {0};
+    CHECK(wifi_mgr_set_cfg(&empty) == true, "S22 空 SSID 保存成功");
+    CHECK(wifi_stub_dhcpc_enabled() == true, "S22 空 SSID 后恢复 DHCP 客户端");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "用法: %s <s1|s2|s3|s4|s5a|s5b|s6|s7|s8|s9|s10|s11|s12|s13|s14|s15|s16|s17|s18|s19>\n", argv[0]);
+        fprintf(stderr, "用法: %s <s1|s2|s3|s4|s5a|s5b|s6|s7|s8|s9|s10|s11|s12|s13|s14|s15|s16|s17|s18|s19|s20|s21|s22>\n", argv[0]);
         return 2;
     }
 
@@ -793,6 +931,9 @@ int main(int argc, char **argv)
     else if (strcmp(argv[1], "s17") == 0) scenario_s17();
     else if (strcmp(argv[1], "s18") == 0) scenario_s18();
     else if (strcmp(argv[1], "s19") == 0) scenario_s19();
+    else if (strcmp(argv[1], "s20") == 0) scenario_s20();
+    else if (strcmp(argv[1], "s21") == 0) scenario_s21();
+    else if (strcmp(argv[1], "s22") == 0) scenario_s22();
     else {
         fprintf(stderr, "未知场景: %s\n", argv[1]);
         return 2;
