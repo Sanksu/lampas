@@ -159,10 +159,14 @@
 
   // 总开关
   document.getElementById("swMaster").addEventListener("change", (e) => {
+    const prev = !e.target.checked;
     post("/api/master?on=" + (e.target.checked ? 1 : 0))
       .then(res => {
         if (res.ok && res.data) applyState(res.data);
-        else reportCtrlFail(res, "总开关");
+        else {
+          e.target.checked = prev;
+          reportCtrlFail(res, "总开关");
+        }
       });
   });
 
@@ -172,6 +176,7 @@
       const idx = el.getAttribute("data-select");
       post("/api/select?idx=" + idx).then(res => {
         if (res.ok && res.data) applyState(res.data);
+        else reportCtrlFail(res, "切换通道");
       });
     });
   });
@@ -280,7 +285,7 @@
     row.className = "presetRow";
 
     const nameIn = document.createElement("input");
-    nameIn.type = "text"; nameIn.maxLength = 12; nameIn.placeholder = "名称";
+    nameIn.type = "text"; nameIn.maxLength = 23; nameIn.placeholder = "名称（≤23字节）";
     nameIn.value = p.name || "";
 
     const yTag = document.createElement("span");
@@ -338,9 +343,23 @@
     for (const row of presetRows.children) {
       const inputs = row.querySelectorAll("input");
       const name = inputs[0].value.trim();
-      const y = Math.max(0, Math.min(100, parseInt(inputs[1].value, 10) || 0));
-      const w = Math.max(0, Math.min(100, parseInt(inputs[2].value, 10) || 0));
+      const yRaw = inputs[1].value.trim();
+      const wRaw = inputs[2].value.trim();
       if (!name) { presetMsg.textContent = "预设名称不能为空"; return; }
+      if (new TextEncoder().encode(name).length > 23) {
+        presetMsg.textContent = "预设名称「" + name + "」超过 23 字节（约 7 个汉字）";
+        return;
+      }
+      if (!/^\d+$/.test(yRaw) || !/^\d+$/.test(wRaw)) {
+        presetMsg.textContent = "预设亮度须为 0~100 的整数";
+        return;
+      }
+      const y = Number(yRaw);
+      const w = Number(wRaw);
+      if (y < 0 || y > 100 || w < 0 || w > 100) {
+        presetMsg.textContent = "预设亮度须在 0~100 范围内";
+        return;
+      }
       next.push({ name, y, w });
     }
     presetMsg.textContent = "保存中…";
@@ -447,14 +466,31 @@
   fetch("/api/ha").then(r => r.ok ? r.json() : null).then(applyHaCfg).catch(() => {});
 
   document.getElementById("saveHa").addEventListener("click", async () => {
-    const payload = {
-      enabled: haEnabled.checked,
-      host: document.getElementById("haHost").value.trim(),
-      port: parseInt(document.getElementById("haPort").value, 10) || 1883,
-      user: document.getElementById("haUser").value.trim(),
-      pass: document.getElementById("haPass").value,
-      prefix: document.getElementById("haPrefix").value.trim() || "homeassistant",
-    };
+    let payload;
+    if (!haEnabled.checked) {
+      payload = { enabled: false };
+    } else {
+      const clearPass = document.getElementById("haClearPass").checked;
+      const portRaw = document.getElementById("haPort").value.trim() || "1883";
+      if (!/^\d+$/.test(portRaw)) {
+        haMsg.textContent = "保存失败：端口须为 1~65535 的整数";
+        return;
+      }
+      const portNum = Number(portRaw);
+      if (portNum < 1 || portNum > 65535) {
+        haMsg.textContent = "保存失败：端口须在 1~65535 范围内";
+        return;
+      }
+      payload = {
+        enabled: true,
+        host: document.getElementById("haHost").value.trim(),
+        port: portNum,
+        user: document.getElementById("haUser").value.trim(),
+        prefix: document.getElementById("haPrefix").value.trim() || "homeassistant",
+      };
+      if (clearPass) payload.clearPass = true;
+      else payload.pass = document.getElementById("haPass").value;
+    }
     haMsg.textContent = "保存中…";
     try {
       const r = await fetch("/api/ha", {
@@ -462,9 +498,15 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (!r.ok) { haMsg.textContent = "保存失败：HTTP " + r.status; return; }
+      if (!r.ok) {
+        haMsg.textContent = r.status === 400
+          ? "保存失败：Broker 地址、端口或前缀不合法"
+          : ("保存失败：HTTP " + r.status);
+        return;
+      }
       const j = await r.json();
       document.getElementById("haPass").value = "";
+      document.getElementById("haClearPass").checked = false;
       applyHaCfg(j);
       haMsg.textContent = "";
       showToast(payload.enabled ? "HA 配置已保存" : "已停用 HA MQTT");
@@ -489,6 +531,7 @@
   const remCfgEdge = document.getElementById("remCfgEdge");
   let remotePollTimer = null;
   let remoteLastCount = 0;
+  let remoteLastPairSeq = null;
 
   function renderRemoteList(ids) {
     remoteList.innerHTML = "";
@@ -549,12 +592,17 @@
       if (remotePollTimer) {
         clearInterval(remotePollTimer);
         remotePollTimer = null;
-        remoteMsg.textContent = (ids.length > remoteLastCount)
+        const pairSeq = (typeof j.lastPairSeq === "number") ? j.lastPairSeq : null;
+        const pairedOk = (pairSeq !== null && remoteLastPairSeq !== null)
+          ? (pairSeq > remoteLastPairSeq)
+          : (ids.length > remoteLastCount);
+        remoteMsg.textContent = pairedOk
           ? "配对成功，已保存至设备"
           : "配对窗口已结束，未检测到新设备";
       }
     }
     remoteLastCount = ids.length;
+    if (typeof j.lastPairSeq === "number") remoteLastPairSeq = j.lastPairSeq;
     if (j.cfg) {
       remCfgFlip.value = String(j.cfg.flip ?? 1);
       remCfgFlat.value = String(j.cfg.flatRot ?? 1);
@@ -602,6 +650,7 @@
       const target = (lastState && lastState.selected === 2) ? lastSingleSel : 2;
       const res = await post("/api/select?idx=" + target);
       if (res.ok && res.data) applyState(res.data);
+      else reportCtrlFail(res, "切换双路");
     });
   }
 
@@ -631,8 +680,12 @@
         if (r.ok) {
           showToast("配置已导入，正在刷新…");
           setTimeout(() => location.reload(), 600);
-        } else {
+        } else if (r.status === 413) {
+          showToast("导入失败：配置文件过大（上限 2 KB）");
+        } else if (r.status === 400) {
           showToast("导入失败：配置格式不合法");
+        } else {
+          showToast("导入失败：HTTP " + r.status);
         }
       } catch {
         showToast("导入失败：无法解析 JSON 文件");
@@ -721,9 +774,10 @@
     }
   });
 
+  const openNet = document.getElementById("openNet");
   document.getElementById("saveNet").addEventListener("click", async () => {
     const body = {
-      ssid: document.getElementById("ssid").value.trim(),
+      ssid: document.getElementById("ssid").value,
       useStatic: useStatic.checked,
       offline: offline.checked,
       staticIp: document.getElementById("staticIp").value.trim(),
@@ -731,7 +785,8 @@
       netmask: document.getElementById("netmask").value.trim(),
     };
     const pw = document.getElementById("password").value;
-    if (pw) body.password = pw;
+    if (openNet && openNet.checked) body.password = "";
+    else if (pw) body.password = pw;
     const msg = document.getElementById("netMsg");
     msg.textContent = "保存中…";
     try {
@@ -740,18 +795,22 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      const j = await r.json().catch(() => null);
       if (r.status === 400) {
-        msg.textContent = "保存失败：静态 IP/网关/掩码格式错误";
+        const detail = await r.text().catch(() => "");
+        msg.textContent = "保存失败：" + (detail.trim() || "参数无效");
       } else if (!r.ok) {
         msg.textContent = "保存失败：HTTP " + r.status;
-      } else if (j && j.ok) {
-        msg.textContent = (offline.checked && !body.ssid)
-          ? "已进入离线模式，设备热点将关闭（按住旋钮上电可重开）"
-          : "已保存，正在重连 WiFi…";
-        showToast("网络配置已保存");
-      } else {
-        msg.textContent = "保存失败：设备写入 NVS 失败";
+      } else if (r.ok) {
+        const j = await r.json().catch(() => null);
+        if (j && j.ok) {
+          if (openNet) openNet.checked = false;
+          msg.textContent = (offline.checked && !body.ssid)
+            ? "已进入离线模式，设备热点将关闭（按住旋钮上电可重开）"
+            : "已保存，正在重连 WiFi…";
+          showToast("网络配置已保存");
+        } else {
+          msg.textContent = "保存失败：设备写入 NVS 失败";
+        }
       }
     } catch (e) {
       msg.textContent = "保存失败：网络错误";
@@ -772,9 +831,12 @@
       document.getElementById("password").value = "";
       setTimeout(() => {
         fetch("/api/net").then(x => x.ok ? x.json() : null).then(j => {
-          if (j && j.lastClear === 0) cmsg.textContent = "清除失败：NVS 写入出错";
-          else cmsg.textContent = "已清除配网";
-        }).catch(() => {});
+          if (j && j.lastClear === 1) cmsg.textContent = "已清除配网";
+          else if (j && j.lastClear === 0) cmsg.textContent = "清除失败：NVS 写入出错";
+          else cmsg.textContent = "清除状态未确认，请刷新页面检查";
+        }).catch(() => {
+          cmsg.textContent = "清除状态未确认，请刷新页面检查";
+        });
       }, 900);
     } catch (e) {
       cmsg.textContent = "清除失败：网络错误";
@@ -913,10 +975,13 @@
       try {
         const r = await fetch("/api/ota", { cache: "no-store" });
         if (r.ok) {
-          clearInterval(timer);
-          otaMsg.textContent = "新固件已上线，正在刷新页面…";
-          showToast("固件升级成功");
-          setTimeout(() => location.reload(), 600);
+          const j = await r.json().catch(() => null);
+          if (j && j.updating === false) {
+            clearInterval(timer);
+            otaMsg.textContent = "新固件已上线，正在刷新页面…";
+            showToast("固件升级成功");
+            setTimeout(() => location.reload(), 600);
+          }
         }
       } catch (e) {}
     }, 1500);
@@ -954,7 +1019,9 @@
 
       const xhr = new XMLHttpRequest();
       xhr.open("POST", "/api/ota");
+      xhr.timeout = 120000;
       xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.setRequestHeader("X-Lampas-OTA", "1");
       xhr.upload.onprogress = (ev) => {
         if (!ev.lengthComputable || ev.total <= 0) return;
         const pct = Math.min(99, Math.floor((ev.loaded * 100) / ev.total));
@@ -977,12 +1044,15 @@
           showToast("升级失败：" + reason);
         }
       };
-      xhr.onerror = () => {
+      const resetOtaErr = (msgText, toastText) => {
         otaBusy = false;
         otaUploadBtn.disabled = false;
-        otaMsg.textContent = "升级失败：网络连接中断";
-        showToast("升级失败：网络中断");
+        otaMsg.textContent = msgText;
+        showToast(toastText);
       };
+      xhr.onerror = () => resetOtaErr("升级失败：网络连接中断", "升级失败：网络中断");
+      xhr.ontimeout = () => resetOtaErr("升级失败：上传超时", "升级失败：上传超时");
+      xhr.onabort = () => resetOtaErr("升级已取消", "升级已取消");
       xhr.send(file);
     });
   }
@@ -992,6 +1062,7 @@
     .then(st => { if (st) applyState(st); }).catch(() => {});
   connectWS();
   setInterval(() => {
+    if (otaBusy) return;   // OTA 期间暂缓轮询，避免争抢单线程 httpd
     fetch("/api/state").then(r => r.ok ? r.json() : null)
       .then(st => { if (st) applyState(st); }).catch(() => {});
   }, 3000);
