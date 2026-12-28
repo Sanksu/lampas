@@ -3,18 +3,42 @@ name: Release
 # 镜像标签已查证：https://hub.docker.com/r/espressif/idf/tags 中存在 v5.4.1
 # merge_bin 与 @flash_args 的用法依据（官方文档）：
 # https://docs.espressif.com/projects/esptool/en/latest/esp32c3/esptool/basic-commands.html#merge-binaries-for-flashing-merge-bin
-# flash_args 由 IDF 构建生成，ESP32-C3 的分区偏移为 0x0 bootloader / 0x8000 分区表 / 0x10000 应用
+# flash_args 由 IDF 构建生成，本仓库分区偏移为 0x0 bootloader / 0x8000 分区表 / 0x20000 应用（见 partitions.csv）
 on:
   push:
     tags:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  host-tests:
+    name: 主机测试与前端资源校验
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 校验前端 .gz 资源同步
+        run: |
+          python3 -c "
+          import gzip, pathlib
+          web = pathlib.Path('firmware/lamp-esp32c3/main/web')
+          for name in ('index.html', 'style.css', 'app.js'):
+              raw = (web / name).read_bytes()
+              gz = gzip.decompress((web / (name + '.gz')).read_bytes())
+              assert raw == gz, f'{name}.gz is out of sync; run python3 tools/gzip_web.py'
+          print('web/*.gz sync OK')
+          "
+
+      - name: 运行主机测试
+        run: python3 tests/run_tests.py
+
   release:
     name: 构建并发布
+    needs: host-tests
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     container: espressif/idf:v5.4.1
     steps:
@@ -37,11 +61,13 @@ jobs:
           cd firmware/lamp-esp32c3/build
           esptool.py --chip esp32c3 merge_bin -o ../../../esp32c3-full.bin @flash_args
 
-      - name: 收集产物
+      - name: 收集产物并生成 SHA-256 校验文件
         shell: bash
         run: |
           mkdir -p dist
           cp esp32c3-full.bin dist/
+          cp firmware/lamp-esp32c3/build/esp32c3.bin dist/esp32c3-ota.bin
+          (cd dist && sha256sum esp32c3-full.bin esp32c3-ota.bin > SHA256SUMS.txt)
 
       - name: 发布 Release
         uses: softprops/action-gh-release@v3
@@ -51,3 +77,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/esp32c3-full.bin
+            dist/esp32c3-ota.bin
+            dist/SHA256SUMS.txt

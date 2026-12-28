@@ -32,5 +32,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: 校验前端 .gz 资源同步
+        run: |
+          python3 -c "
+          import gzip, pathlib
+          web = pathlib.Path('firmware/lamp-esp32c3/main/web')
+          for name in ('index.html', 'style.css', 'app.js'):
+              raw = (web / name).read_bytes()
+              gz = gzip.decompress((web / (name + '.gz')).read_bytes())
+              assert raw == gz, f'{name}.gz is out of sync; run python3 tools/gzip_web.py'
+          print('web/*.gz sync OK')
+          "
+
       - name: 运行主机测试
         run: python3 tests/run_tests.py
