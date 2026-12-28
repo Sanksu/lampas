@@ -79,10 +79,15 @@ west build -b promicro_nrf52840/nrf52840/uf2 --no-sysbuild
   - `info`：打印当前 `dev_id` 与发送序号 `seq`
   - `mon`：唤醒 IMU 并输出 10 秒实时姿态/角速度与掀边状态日志
 
-### 功耗说明与极限续航编译
+### 功耗说明与调试/低功耗构建
+- **默认量产低功耗配置（`prj.conf`）**：关闭 USB CDC ACM 与串口日志，启用 nRF52840 `REG1` DC-DC，`P0.02` / `P0.06` 使用低功耗 `GPIO PORT DETECT`（`sense-edge-mask`），休眠期自动 `SUSPEND` `SPIM3`（触发 Errata 195 关断并锁高 `CS`），CPU 完全事件驱动零轮询唤醒。
 - **活跃态**：Accel `120 Hz` + Gyro `120 Hz` 无阻塞 100 Hz 轮询（带静止在线零偏自校准与梯形积分），旋转步进经 65 ms 聚合 + 非阻塞 BLE 广播（20 ms 间隔、150 ms 突发）。
-- **休眠态**：静止 **15 秒**后自动关闭 Gyro，Accel 切至 `30 Hz Low-Power 1`（`WK_THS = 187.5 mg` 防敲桌震醒，并配 500 ms 低频姿态变化兜底探测），实测整夜静置零假唤醒。
-- **装电池长期使用前**：如需极限低功耗（待机电流降至数十微安级），可在 `prj.conf` 中关闭 USB CDC 与日志（`CONFIG_USB_DEVICE_STACK=n`、`CONFIG_LOG=n`）重新编译；关闭 USB 后串口 `dfu` 命令不可用，后续更新需双击 `RST` 进入 UF2。
+- **休眠态**：静止 **15 秒**后自动关闭 Gyro，Accel 切至 `30 Hz Low-Power 1` 并同时开启硬件 `INT1_WU`（`187.5 mg` 防敲桌假唤醒）+ `INT1_6D`（`60°` 极慢翻面硬件唤醒），零轮询待机。
+- **开启 USB 调试版**：如需串口 `dfu` / `info` / `mon` 命令，编译时追加 `prj_debug.conf`：
+  ```bash
+  west build -p auto -b promicro_nrf52840/nrf52840/uf2 --no-sysbuild -- -DEXTRA_CONF_FILE=prj_debug.conf
+  ```
+  > 默认低功耗固件关闭了 USB 串口，下次更新固件需双击 Pro Micro 的 `RST` 引脚进入 `NICENANO` UF2 U 盘拖入烧录。
 
 ---
 
@@ -90,4 +95,4 @@ west build -b promicro_nrf52840/nrf52840/uf2 --no-sysbuild
 
 - [ ] **加入微型线性马达（LRA）触觉反馈**：配合驱动芯片（如 DRV2605L 或 PWM 谐振驱动），在每旋转 12° 步进、单手掀边切路、翻面开关及按键多击时提供干脆的棘轮/确认微震反馈，强化无屏盲操手感。
 - [ ] **独立建仓演化为通用无线控制器**：解耦台灯专属语义，面向通用桌面与智能家居控制场景（可同时支持 BTHome v2 等标准 BLE 广播协议直连 Home Assistant / ESPHome 蓝牙代理）。
-- [ ] **外壳与结构打磨**：底/顶面增加极薄硅胶防滑环改善硬桌面旋转顺滑度与静音表现，并提供关闭 USB 的极限低功耗量产编译配置。
+- [ ] **外壳与结构打磨**：底/顶面增加极薄硅胶防滑环改善硬桌面旋转顺滑度与静音表现。

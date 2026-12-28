@@ -19,11 +19,8 @@ int lsm6dsv_init(lsm6dsv_dev_t *dev);
 // 切换至活跃模式（120 Hz Accel + 120 Hz Gyro，用于手势追踪）
 int lsm6dsv_set_active(lsm6dsv_dev_t *dev);
 
-// 切换至超低功耗监听模式（30 Hz 低功耗 Accel + Gyro 关断，仅靠 Wake-up 唤醒）
+// 切换至超低功耗监听模式（30 Hz 低功耗 Accel + Gyro 关断，靠 Wake-up + 6D 唤醒）
 int lsm6dsv_set_sleep(lsm6dsv_dev_t *dev);
 
 // 一次性突发读取 6 轴加速度 (g) 与角速度 (dps)
 int lsm6dsv_read_ag(lsm6dsv_dev_t *dev, lsm6dsv_data_t *out);
-
-// 读取并清除锁存的唤醒/事件标志（硬件 Tap 已关闭；single_tap / raw_tap 仅保留接口兼容，可为 NULL）
-int lsm6dsv_read_events(lsm6dsv_dev_t *dev, bool *single_tap, bool *wake_up, uint8_t *raw_tap);

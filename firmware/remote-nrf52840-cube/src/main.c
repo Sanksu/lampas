@@ -4,7 +4,10 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/spi.h>
+#include <zephyr/pm/device.h>
+#if IS_ENABLED(CONFIG_USB_DEVICE_STACK)
 #include <zephyr/drivers/uart.h>
+#endif
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/printk.h>
@@ -44,6 +47,7 @@ SYS_INIT(board_slimevr_stackedspi_pre_init, PRE_KERNEL_1, CONFIG_KERNEL_INIT_PRI
 #define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
 
 static const struct gpio_dt_spec s_imu_int = GPIO_DT_SPEC_GET(ZEPHYR_USER_NODE, imu_int_gpios);
+static const struct gpio_dt_spec s_imu_cs  = GPIO_DT_SPEC_GET(DT_NODELABEL(spi3), cs_gpios);
 static const struct gpio_dt_spec s_led     = GPIO_DT_SPEC_GET(ZEPHYR_USER_NODE, status_led_gpios);
 static const struct gpio_dt_spec s_btn     = GPIO_DT_SPEC_GET(ZEPHYR_USER_NODE, pair_btn_gpios);
 
@@ -57,7 +61,9 @@ static lsm6dsv_dev_t s_imu = {
 static struct gpio_callback s_int_cb;
 static struct gpio_callback s_btn_cb;
 static K_SEM_DEFINE(s_wake_sem, 0, 1);
-static volatile bool s_int_pending = false;
+static volatile bool s_btn_wake_capture = false; // 进睡/休眠期间由 btn_isr 锁存按键边沿，防止短按被吞
+static volatile bool s_btn_wake_edge = false;
+static volatile int64_t s_btn_wake_ms = 0;
 
 static uint32_t s_dev_id = 0;
 static uint16_t s_seq = 0;
@@ -69,8 +75,11 @@ static K_MUTEX_DEFINE(s_adv_lock);
 // 静止 15 秒后进入低功耗监听模式；活跃态 100Hz 无阻塞采样确保旋转线性跟手、掀边零漏检
 #define IDLE_SLEEP_MS            15000
 #define SAMPLE_PERIOD_MS         10
+#define BTN_DEBOUNCE_MS          25      // P0.06 机械触点软件消抖
+#define ADV_INTERVAL_20MS        0x0020  // 32 * 0.625ms = 20ms
 #define ADV_BURST_ROT_MS         150
 #define ADV_BURST_IMPORTANT_MS   260     // 翻面开关/掀边/按键等单次关键事件加长广播，抵御调光后 Wi-Fi 突发干扰
+#define ADV_BURST_PAIR_MS        1000    // 配对广播加长至 1000ms（与 CH592F 旋钮对齐，穿透配网页 Wi-Fi 突发）
 #define IMPORTANT_GUARD_MS       130     // 关键离散事件（翻面/掀边/按键）至少独占广播 130ms，不被旋转覆盖
 
 static void adv_stop_work_fn(struct k_work *work)
@@ -99,7 +108,6 @@ static void imu_int_isr(const struct device *dev, struct gpio_callback *cb, uint
     ARG_UNUSED(dev);
     ARG_UNUSED(cb);
     ARG_UNUSED(pins);
-    s_int_pending = true;
     k_sem_give(&s_wake_sem);
 }
 
@@ -108,6 +116,10 @@ static void btn_isr(const struct device *dev, struct gpio_callback *cb, uint32_t
     ARG_UNUSED(dev);
     ARG_UNUSED(cb);
     ARG_UNUSED(pins);
+    if (s_btn_wake_capture && !s_btn_wake_edge) {
+        s_btn_wake_edge = true;
+        s_btn_wake_ms = k_uptime_get();
+    }
     k_sem_give(&s_wake_sem);
 }
 
@@ -138,16 +150,18 @@ static int send_remote_cmd(uint8_t cmd, int8_t arg)
     if (s_adv_active) {
         rc = bt_le_adv_update_data(ad, ARRAY_SIZE(ad), NULL, 0);
     } else {
-        // Legacy ADV_NONCONN_IND，20ms 间隔（0x0020 * 0.625ms = 20ms）
+        // Legacy ADV_NONCONN_IND，显式 20ms 间隔（0x0020 * 0.625ms = 20ms）
         const struct bt_le_adv_param param =
-            BT_LE_ADV_PARAM_INIT(0, BT_GAP_ADV_FAST_INT_MIN_1, BT_GAP_ADV_FAST_INT_MIN_1, NULL);
+            BT_LE_ADV_PARAM_INIT(0, ADV_INTERVAL_20MS, ADV_INTERVAL_20MS, NULL);
         rc = bt_le_adv_start(&param, ad, ARRAY_SIZE(ad), NULL, 0);
         if (rc == 0) s_adv_active = true;
     }
     if (rc == 0) {
-        int burst_ms = (cmd == BLE_REMOTE_EVT_FLAT_ROT || cmd == BLE_REMOTE_EVT_TILT_ROT)
-                           ? ADV_BURST_ROT_MS
-                           : ADV_BURST_IMPORTANT_MS;
+        int burst_ms = (cmd == BLE_REMOTE_CMD_PAIR)
+                           ? ADV_BURST_PAIR_MS
+                           : ((cmd == BLE_REMOTE_EVT_FLAT_ROT || cmd == BLE_REMOTE_EVT_TILT_ROT)
+                                  ? ADV_BURST_ROT_MS
+                                  : ADV_BURST_IMPORTANT_MS);
         s_adv_stop_at_ms = k_uptime_get() + burst_ms;
         k_work_reschedule(&s_adv_stop_work, K_MSEC(burst_ms));
     }
@@ -177,24 +191,77 @@ static int board_hw_init(void)
         LOG_ERR("IMU INT GPIO not ready");
         return -ENODEV;
     }
-    gpio_pin_configure_dt(&s_imu_int, GPIO_INPUT);
-    gpio_pin_interrupt_configure_dt(&s_imu_int, GPIO_INT_EDGE_TO_ACTIVE);
+    int rc = gpio_pin_configure_dt(&s_imu_int, GPIO_INPUT);
+    if (rc != 0) return rc;
+    rc = gpio_pin_interrupt_configure_dt(&s_imu_int, GPIO_INT_EDGE_TO_ACTIVE);
+    if (rc != 0) return rc;
     gpio_init_callback(&s_int_cb, imu_int_isr, BIT(s_imu_int.pin));
-    gpio_add_callback(s_imu_int.port, &s_int_cb);
+    rc = gpio_add_callback(s_imu_int.port, &s_int_cb);
+    if (rc != 0) return rc;
 
     // 3. 可选配对按键 (P0.06)
     if (gpio_is_ready_dt(&s_btn)) {
-        gpio_pin_configure_dt(&s_btn, GPIO_INPUT);
-        gpio_pin_interrupt_configure_dt(&s_btn, GPIO_INT_EDGE_TO_ACTIVE);
-        gpio_init_callback(&s_btn_cb, btn_isr, BIT(s_btn.pin));
-        gpio_add_callback(s_btn.port, &s_btn_cb);
+        int brc = gpio_pin_configure_dt(&s_btn, GPIO_INPUT);
+        if (brc == 0) brc = gpio_pin_interrupt_configure_dt(&s_btn, GPIO_INT_EDGE_TO_ACTIVE);
+        if (brc == 0) {
+            gpio_init_callback(&s_btn_cb, btn_isr, BIT(s_btn.pin));
+            brc = gpio_add_callback(s_btn.port, &s_btn_cb);
+        }
+        if (brc != 0) {
+            LOG_WRN("SW0 button init failed (%d)", brc);
+        }
     }
     return 0;
 }
 
-// USB 串口命令轮询：发送 "dfu" 直接重启进入 Adafruit UF2 Bootloader（无需双击 RESET）
+// 进入超低功耗休眠：LSM6DSV 切 30Hz LP1 + (INT1_WU | INT1_6D)，挂起 SPIM3（触发 Errata 195 关断）并锁高 CS。
+// 返回 0 表示已就绪可睡；非 0 表示 SPI 切换失败，调用方严禁进入 K_FOREVER 死睡。
+static int enter_imu_sleep(void)
+{
+    s_btn_wake_edge = false;
+    s_btn_wake_capture = true;
+
+    int rc = lsm6dsv_set_sleep(&s_imu);
+    if (rc != 0) {
+        s_btn_wake_capture = false;
+        LOG_ERR("lsm6dsv_set_sleep failed (%d), aborting sleep", rc);
+        return rc;
+    }
+    int pm_rc = pm_device_action_run(s_imu.bus.bus, PM_DEVICE_ACTION_SUSPEND);
+    if (pm_rc != 0 && pm_rc != -EALREADY) {
+        LOG_WRN("SPIM3 suspend failed (%d)", pm_rc);
+    }
+    // spim_suspend 会将 CS 切回高阻断开，显式输出非激活态（高电平）防 LSM6DSV CS 浮空漏电或误入 I2C
+    if (gpio_is_ready_dt(&s_imu_cs)) {
+        (void)gpio_pin_configure_dt(&s_imu_cs, GPIO_OUTPUT_INACTIVE);
+    }
+    k_sem_reset(&s_wake_sem);
+    // 竞态兜底：若切休眠 200ms 窗内发生按键边沿、INT1 已拉高锁存或按键仍被按下，立即触发唤醒
+    if (s_btn_wake_edge
+        || (gpio_is_ready_dt(&s_imu_int) && gpio_pin_get_dt(&s_imu_int) > 0)
+        || (gpio_is_ready_dt(&s_btn) && gpio_pin_get_dt(&s_btn) > 0)) {
+        k_sem_give(&s_wake_sem);
+    }
+    return 0;
+}
+
+static void exit_imu_sleep(void)
+{
+    int pm_rc = pm_device_action_run(s_imu.bus.bus, PM_DEVICE_ACTION_RESUME);
+    if (pm_rc != 0 && pm_rc != -EALREADY) {
+        LOG_ERR("SPIM3 resume failed (%d)", pm_rc);
+    }
+    int rc = lsm6dsv_set_active(&s_imu);
+    if (rc != 0) {
+        LOG_ERR("lsm6dsv_set_active failed (%d)", rc);
+    }
+    s_btn_wake_capture = false;
+}
+
+// USB 串口命令轮询：发送 "dfu" 直接重启进入 Adafruit UF2 Bootloader（仅调试构建启用）
 static void poll_usb_commands(void)
 {
+#if IS_ENABLED(CONFIG_USB_DEVICE_STACK)
     static const struct device *const uart = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
     static char line[32];
     static size_t pos = 0;
@@ -223,6 +290,7 @@ static void poll_usb_commands(void)
             line[pos++] = (char)ch;
         }
     }
+#endif
 }
 
 int main(void)
@@ -249,7 +317,7 @@ int main(void)
         int blinks = (rc == -2) ? 2 : ((rc == -3) ? 3 : ((rc == -4) ? 4 : 1));
         for (int b = 0; b < blinks; b++) {
             led_pulse(300);
-            k_msleep(300);
+            k_msleep(600);   // 300ms 亮 + 300ms 灭，避免闪灯码粘连成长亮
         }
         k_msleep(2000);
         rc = lsm6dsv_init(&s_imu);
@@ -262,12 +330,16 @@ int main(void)
     cube_gesture_init(&gest);
     bool sleeping = false;
 
-    // SW0 (P0.06) 按键状态机：短按 1 下发 BTN_CLICK（切单/双路）/ 双击发 BTN_DBLCLICK（切预设）/ 长按 5s 配对
+    // SW0 (P0.06) 按键状态机：带 25ms 消抖；短按切单/双路、双击切预设、长按 5s 配对
+    bool btn_raw_last = false;
+    bool btn_debounced = false;
+    int64_t btn_change_ms = 0;
     bool btn_prev = false;
     bool btn_long_fired = false;
     int64_t btn_down_ms = 0;
     int     btn_clicks = 0;
     int64_t btn_last_rel_ms = 0;
+    int     imu_read_errs = 0;
 
     // 旋转步数聚合（65ms 窗口）：既保持 100Hz 无阻塞精确积分，又避免快拧时覆盖尚未被台灯扫到的前帧
     uint8_t rot_pend_cmd = 0;
@@ -279,35 +351,58 @@ int main(void)
         poll_usb_commands();
 
         if (sleeping) {
-            // 等待 INT1 运动唤醒中断或 SW0 按键唤醒；每 500ms 兜底检查一次姿态变化，
-            // 彻底杜绝轻柔慢翻或 INT1 锁存导致的“休眠后翻面关灯失效”问题。
+            // 纯事件驱动休眠：靠 LSM6DSV 硬件 INT1_WU (运动) + INT1_6D (60° 慢翻换面) 与 SW0 按键唤醒，
+            // 期间 SPIM3 完全挂起、CPU 零轮询唤醒（仅调试开启 USB 时保留 500ms 串口命令检查，不唤醒 SPI）。
+#if IS_ENABLED(CONFIG_USB_DEVICE_STACK)
             int wrc = k_sem_take(&s_wake_sem, K_MSEC(500));
             poll_usb_commands();
-            if (wrc != 0) {
-                bool st = false, wu = false;
-                lsm6dsv_read_events(&s_imu, &st, &wu, NULL);
-                lsm6dsv_data_t probe;
-                if (!st && !wu && k_uptime_get() >= s_mon_until_ms
-                    && lsm6dsv_read_ag(&s_imu, &probe) == 0) {
-                    bool moved = false;
-                    if (gest.stable_face == CUBE_FACE_TOP    && probe.az < 0.70f)  moved = true;
-                    if (gest.stable_face == CUBE_FACE_BOTTOM && probe.az > -0.70f) moved = true;
-                    if (gest.stable_face != CUBE_FACE_TOP && gest.stable_face != CUBE_FACE_BOTTOM
-                        && (probe.az > 0.70f || probe.az < -0.70f)) moved = true;
-                    if (!moved) continue;
-                }
+            if (wrc != 0 && k_uptime_get() >= s_mon_until_ms) {
+                continue;
             }
-            lsm6dsv_set_active(&s_imu);
+#else
+            k_sem_take(&s_wake_sem, K_FOREVER);
+#endif
+            exit_imu_sleep();
             sleeping = false;
             gest.last_activity_ms = k_uptime_get();
+            // 补偿休眠唤醒 40ms 建立期间完成的短按（或仍在按住的长按），避免首按被吞
+            if (s_btn_wake_edge) {
+                int64_t wake_ms = s_btn_wake_ms;
+                s_btn_wake_edge = false;
+                bool still_held = gpio_is_ready_dt(&s_btn) && (gpio_pin_get_dt(&s_btn) > 0);
+                if (still_held) {
+                    btn_raw_last = true;
+                    btn_debounced = true;
+                    btn_prev = true;
+                    btn_down_ms = wake_ms;
+                    btn_long_fired = false;
+                } else {
+                    btn_clicks++;
+                    btn_last_rel_ms = k_uptime_get();
+                    if (btn_clicks >= 2) {
+                        btn_clicks = 0;
+                        rot_pend_arg = 0;
+                        send_remote_cmd(BLE_REMOTE_EVT_BTN_DBLCLICK, 0);
+                        important_guard_until_ms = btn_last_rel_ms + IMPORTANT_GUARD_MS;
+                    }
+                }
+            }
             LOG_INF("Woke from IMU sleep");
         }
 
         int64_t now = k_uptime_get();
 
-        // 处理 SW0 (P0.06) 按键：短按 1 下发 BTN_CLICK（单/双路）/ 双击发 BTN_DBLCLICK（下一预设）/ 长按 5s 配对
+        // 处理 SW0 (P0.06) 按键（25ms 软件消抖）：短按 1 下切单/双路 / 双击下一预设 / 长按 5s 配对
         if (gpio_is_ready_dt(&s_btn)) {
-            bool pressed = (gpio_pin_get_dt(&s_btn) > 0);
+            bool raw = (gpio_pin_get_dt(&s_btn) > 0);
+            if (raw != btn_raw_last) {
+                btn_raw_last = raw;
+                btn_change_ms = now;
+            }
+            if (raw != btn_debounced && (now - btn_change_ms) >= BTN_DEBOUNCE_MS) {
+                btn_debounced = raw;
+            }
+            bool pressed = btn_debounced;
             if (pressed || btn_clicks > 0) {
                 gest.last_activity_ms = now; // 按键连击/长按配对期间禁止超时休眠
             }
@@ -342,18 +437,13 @@ int main(void)
             btn_prev = pressed;
         }
 
-        // 活跃态读取并清除锁存的 INT1 唤醒事件标志（硬件 Tap 已关闭，仅保留接口读清状态）
-        bool single_tap = false, wake_up = false;
-        uint8_t raw_tap = 0;
-        s_int_pending = false;
-        lsm6dsv_read_events(&s_imu, &single_tap, &wake_up, &raw_tap);
-
         lsm6dsv_data_t d;
         if (lsm6dsv_read_ag(&s_imu, &d) == 0) {
+            imu_read_errs = 0;
             cube_sample_t s = {
                 .ax = d.ax, .ay = d.ay, .az = d.az,
                 .gx = d.gx, .gy = d.gy, .gz = d.gz,
-                .single_tap = single_tap,
+                .single_tap = false,
                 .now_ms = k_uptime_get(),
             };
             cube_action_t act;
@@ -395,12 +485,15 @@ int main(void)
             }
             if (s.now_ms >= s_mon_until_ms && cube_gesture_idle_ms(&gest, s.now_ms) >= IDLE_SLEEP_MS) {
                 LOG_INF("Idle %dms -> IMU low-power sleep", IDLE_SLEEP_MS);
-                lsm6dsv_set_sleep(&s_imu);
-                s_int_pending = false;
-                k_sem_reset(&s_wake_sem);
-                sleeping = true;
-                continue;
+                if (enter_imu_sleep() == 0) {
+                    sleeping = true;
+                    continue;
+                }
+                // 进睡失败：退避 2s 再试，避免死睡或 10ms 频率刷错误日志
+                gest.last_activity_ms = s.now_ms - IDLE_SLEEP_MS + 2000;
             }
+        } else if ((++imu_read_errs % 100) == 1) {
+            LOG_WRN("lsm6dsv_read_ag failed (%d consecutive)", imu_read_errs);
         }
 
         k_msleep(SAMPLE_PERIOD_MS);

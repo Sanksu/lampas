@@ -15,8 +15,10 @@ LOG_MODULE_REGISTER(lsm6dsv, LOG_LEVEL_INF);
 #define REG_OUTX_L_G          0x22u
 #define REG_WAKE_UP_SRC       0x45u
 #define REG_TAP_SRC           0x46u   // 仅用于切模式读清锁存状态（硬件 Tap 已关闭）
+#define REG_D6D_SRC           0x47u   // 6D 姿态变化中断源（与 WAKE_UP_SRC/TAP_SRC 地址连续）
 #define REG_FUNCTIONS_ENABLE  0x50u
 #define REG_TAP_CFG0          0x56u   // 仅用于配置 LIR=1（中断锁存）
+#define REG_TAP_THS_6D        0x59u   // 6D 换面角度阈值（bit[6:5] SIXD_THS: 10b=60°）
 #define REG_WAKE_UP_THS       0x5Bu
 #define REG_WAKE_UP_DUR       0x5Cu
 #define REG_MD1_CFG           0x5Eu
@@ -94,8 +96,10 @@ int lsm6dsv_init(lsm6dsv_dev_t *dev)
     rc = reg_write(dev, REG_CTRL8, 0x01u);
     if (rc != 0) return rc;
 
-    // 仅启用 Wake-up 中断（关闭硬件 Tap，活跃态切 120Hz 省电且彻底免疫敲桌误触）
+    // 仅启用 Wake-up + 6D 姿态变化中断（关闭硬件 Tap，活跃态切 120Hz 省电且彻底免疫敲桌误触）
     rc = reg_write(dev, REG_TAP_CFG0, 0x01u);       // LIR=1 (bit0)，不开启 Tap 轴
+    if (rc != 0) return rc;
+    rc = reg_write(dev, REG_TAP_THS_6D, 0x40u);     // SIXD_THS=10b (60°)：极慢翻面跨过 60° 即硬件触发 INT1_6D
     if (rc != 0) return rc;
     rc = reg_write(dev, REG_WAKE_UP_THS, 0x03u);    // SINGLE_DOUBLE_TAP=0, WK_THS=3 (~187.5mg @ ±4g，防敲桌误醒)
     if (rc != 0) return rc;
@@ -109,7 +113,7 @@ int lsm6dsv_init(lsm6dsv_dev_t *dev)
 
 int lsm6dsv_set_active(lsm6dsv_dev_t *dev)
 {
-    // 先屏蔽 INT1 切换 ODR，等待滤波器稳定并清空切换瞬态锁存
+    // 活跃态由 100Hz 主循环主动采样，直接关闭 INT1 路由（避免运动期间无意义的 GPIO 中断开销）
     int rc = reg_write(dev, REG_MD1_CFG, 0x00u);
     if (rc != 0) return rc;
     // Accel 120 Hz High-Perf (0x06) + Gyro 120 Hz High-Perf (0x06，匹配 100Hz 轮询减少重复读旧帧)
@@ -118,16 +122,15 @@ int lsm6dsv_set_active(lsm6dsv_dev_t *dev)
     rc = reg_write(dev, REG_CTRL2, 0x06u);
     if (rc != 0) return rc;
     k_msleep(40); // 留足 Gyro Power-Down -> Active 上电建立时间，避开唤醒首帧瞬态零偏
-    uint8_t dummy = 0;
-    (void)reg_read(dev, REG_TAP_SRC, &dummy, 1);
-    (void)reg_read(dev, REG_WAKE_UP_SRC, &dummy, 1);
-    return reg_write(dev, REG_MD1_CFG, 0x20u);      // 仅 INT1_WU (bit5)
+    uint8_t dummy[3] = {0};
+    (void)reg_read(dev, REG_WAKE_UP_SRC, dummy, sizeof(dummy)); // 一次性读清 WAKE_UP/TAP/D6D 锁存
+    return 0;
 }
 
 int lsm6dsv_set_sleep(lsm6dsv_dev_t *dev)
 {
-    // 先屏蔽 INT1，切到 30 Hz Low-Power 1 并等待 200ms (~6 采样周期) 让唤醒高通滤波器完全稳定，
-    // 清空瞬态锁存后再仅使能 INT1_WU，彻底根除 15 秒循环假唤醒
+    // 先屏蔽 INT1，切到 30 Hz Low-Power 1 并等待 200ms (~6 采样周期) 让唤醒高通与 6D 滤波器完全稳定，
+    // 清空瞬态锁存后再同时使能 INT1_WU (bit5) + INT1_6D (bit2)，兼顾防敲桌假唤醒与极慢翻面硬件唤醒
     int rc = reg_write(dev, REG_MD1_CFG, 0x00u);
     if (rc != 0) return rc;
     rc = reg_write(dev, REG_CTRL2, 0x00u);
@@ -135,10 +138,9 @@ int lsm6dsv_set_sleep(lsm6dsv_dev_t *dev)
     rc = reg_write(dev, REG_CTRL1, 0x44u);
     if (rc != 0) return rc;
     k_msleep(200);
-    uint8_t dummy = 0;
-    (void)reg_read(dev, REG_TAP_SRC, &dummy, 1);
-    (void)reg_read(dev, REG_WAKE_UP_SRC, &dummy, 1);
-    return reg_write(dev, REG_MD1_CFG, 0x20u);      // 休眠仅开 INT1_WU（30Hz 下硬件 Tap 无效）
+    uint8_t dummy[3] = {0};
+    (void)reg_read(dev, REG_WAKE_UP_SRC, dummy, sizeof(dummy));
+    return reg_write(dev, REG_MD1_CFG, 0x24u);      // INT1_WU (0x20) | INT1_6D (0x04)
 }
 
 int lsm6dsv_read_ag(lsm6dsv_dev_t *dev, lsm6dsv_data_t *out)
@@ -160,16 +162,5 @@ int lsm6dsv_read_ag(lsm6dsv_dev_t *dev, lsm6dsv_data_t *out)
     out->ax = (float)ax * ACCEL_SENS_4G;
     out->ay = (float)ay * ACCEL_SENS_4G;
     out->az = (float)az * ACCEL_SENS_4G;
-    return 0;
-}
-
-int lsm6dsv_read_events(lsm6dsv_dev_t *dev, bool *single_tap, bool *wake_up, uint8_t *raw_tap)
-{
-    uint8_t src[2] = {0};
-    int rc = reg_read(dev, REG_WAKE_UP_SRC, src, sizeof(src));
-    if (rc != 0) return rc;
-    if (wake_up)    *wake_up    = (src[0] & 0x08u) != 0;   // WU_IA
-    if (single_tap) *single_tap = (src[1] & 0x20u) != 0;   // SINGLE_TAP
-    if (raw_tap)    *raw_tap    = src[1];
     return 0;
 }

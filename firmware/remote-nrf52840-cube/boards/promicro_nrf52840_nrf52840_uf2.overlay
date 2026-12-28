@@ -11,6 +11,8 @@
 //   用户按键  : P0.06 (上拉，低有效)
 //   板载 LED  : P0.15 (高有效)
 
+#include <zephyr/dt-bindings/regulator/nrf5x.h>
+
 &pinctrl {
 	spi3_default: spi3_default {
 		group1 {
@@ -46,6 +48,19 @@
 &spi2 { status = "disabled"; };
 &pwm0 { status = "disabled"; };
 &uart0 { status = "disabled"; };
+&adc { status = "disabled"; };
+&ieee802154 { status = "disabled"; };
+
+// 启用 nRF52840 内部 REG1 DC-DC 降压（活跃采样与 BLE 广播功耗减半）
+&reg1 {
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
+};
+
+// P0.02 (IMU INT1) 与 P0.06 (SW0) 强制使用低功耗 GPIO PORT DETECT（<1uA），
+// 避免 Zephyr 默认分配 GPIOTE IN 高精度通道拉起 16MHz 时钟常驻 ~400-500uA
+&gpio0 {
+	sense-edge-mask = <0x00000044>;
+};
 
 &spi3 {
 	compatible = "nordic,nrf-spim";
