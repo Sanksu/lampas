@@ -2,9 +2,16 @@
 #include "ble_remote_proto.h"
 #include <string.h>
 
-// 128-bit 协议认证密钥（SipHash-2-4），发射端 CH592F 需使用同一组密钥
-static const uint64_t SIP_K0 = 0x4C616D7061735245ULL;   // "LampasRE"
-static const uint64_t SIP_K1 = 0x4348353932463031ULL;   // "CH592F01"
+// 128-bit 协议认证密钥（SipHash-2-4），发射端与接收端需使用同一组密钥。
+// 仓库默认为公开占位值，量产/安全部署请在编译期通过 -DBLE_REMOTE_SIP_K0 / -DBLE_REMOTE_SIP_K1 覆盖。
+#ifndef BLE_REMOTE_SIP_K0
+#define BLE_REMOTE_SIP_K0 0x4C616D7061735245ULL   // "LampasRE"
+#endif
+#ifndef BLE_REMOTE_SIP_K1
+#define BLE_REMOTE_SIP_K1 0x4348353932463031ULL   // "CH592F01"
+#endif
+static const uint64_t SIP_K0 = BLE_REMOTE_SIP_K0;
+static const uint64_t SIP_K1 = BLE_REMOTE_SIP_K1;
 
 static inline uint64_t rotl64(uint64_t x, int b)
 {
@@ -252,11 +259,11 @@ ble_remote_res_t ble_remote_rx_process(ble_remote_rx_t *rx,
     if (idx < 0) return BLE_REMOTE_RES_IGNORE;
 
     // 3) 每设备独立 16-bit 滑动窗口去重（支持 65535 -> 0 回绕，并兼容遥控器换电/重启后 seq 从 1 重计）
+    //    注：diff == 0 必须同样走 reboot_resync 判断，否则刚以 seq=1 配对后重启首帧会被提前吞掉
     ble_remote_slot_t *slot = &rx->slots[idx];
     if (slot->has_last_seq) {
-        if (f.seq == slot->last_seq) return BLE_REMOTE_RES_IGNORE;
-        int16_t diff = (int16_t)(f.seq - slot->last_seq);
-        if (diff <= 0) {
+        uint16_t diff = (uint16_t)(f.seq - slot->last_seq);
+        if (diff == 0u || diff >= 0x8000u) {
             bool reboot_resync = ((now_ms - slot->last_rx_ms) >= 2000)
                               && (f.seq >= 1u && f.seq <= 32u);
             if (!reboot_resync) return BLE_REMOTE_RES_IGNORE;
