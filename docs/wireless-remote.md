@@ -1,7 +1,7 @@
 # 无线遥控控制器设计文档（CH592F 旋钮 / nRF52840 扁方块）
 
 本文定义面向 Lampas 台灯（ESP32-C3，主力控制为板载 EC11 编码器 + Web）的可选 **BLE 无连接广播无线遥控协议**与各控制器说明：
-- CH592F 旋钮固件（**进行中**，状态机已单测，WCH EVT 适配中）见 [`firmware/remote-ch592f-knob/README.md`](../firmware/remote-ch592f-knob/README.md)
+- CH592F 旋钮固件（**已完成代码与 Makefile**，状态机已单测，待真机烧录验证）见 [`firmware/remote-ch592f-knob/README.md`](../firmware/remote-ch592f-knob/README.md)
 - nRF52840 扁方块固件（**实验性**，本仓不做主流推荐，后续计划独立建仓作为通用控制器并加入微型线性马达触觉反馈）见 [`firmware/remote-nrf52840-cube/README.md`](../firmware/remote-nrf52840-cube/README.md)
 
 ---
@@ -30,11 +30,11 @@
 |---|---|---|---|
 | **顺 / 逆时针旋转** | `0x01` `ROTATE` | `int8_t delta`（正顺负逆） | 调节当前选中路亮度（主板速度自适应步进 + 感知空间平滑渐变） |
 | **短按** | `0x02` `SHORT_PRESS` | `0` | 切换当前选中路（`Y ↔ W`）并唤醒 OLED |
-| **长按（~0.8 s）** | `0x03` `LONG_PRESS` | `0` | 切换总开关（开/关两路）并立即落盘 NVS |
+| **长按（~0.8 s）** | `0x03` `LONG_PRESS` | `0` | 切换总开关（开/关两路），600 ms 延迟落盘 NVS |
 | **按住并旋转** | `0x04` `PRESS_ROTATE` | `int8_t delta`（正下一项/负上一项） | 循环切换已保存的场景预设（自动适配 `Y/W` 调换） |
 | **超长按（5 s）** | `0x05` `PAIR` | `0` | 发出配对广播，与网页端 30s 配对窗口绑定 |
-| **明确开灯（魔杖/手势）** | `0x10` `POWER_ON` | `0` | 幂等打开总开关（Lumos）并立即落盘 NVS |
-| **明确关灯（魔杖/手势）** | `0x11` `POWER_OFF` | `0` | 幂等关闭总开关（Nox）并立即落盘 NVS |
+| **明确开灯（魔杖/手势）** | `0x10` `POWER_ON` | `0` | 幂等打开总开关（Lumos），600 ms 延迟落盘 NVS |
+| **明确关灯（魔杖/手势）** | `0x11` `POWER_OFF` | `0` | 幂等关闭总开关（Nox），600 ms 延迟落盘 NVS |
 | **直达指定预设** | `0x12` `PRESET_IDX` | `0..7` | 直接应用第 `arg` 号预设（自动适配 `Y/W` 调换） |
 | **双路同步调亮** | `0x13` `BRIGHT_ALL` | `int8_t delta` | 双路原子同步调亮（仅一路亮时零路保持熄灭；两路均亮按锚点保比例缩放） |
 | **色温冷暖偏移** | `0x14` `WARM_SHIFT` | `int8_t delta` | 正值更暖（`Y+ W-`），负值更冷（`W+ Y-`），总亮度 `Y+W` 守恒并在 0/100 边界联动夹紧 |
@@ -84,13 +84,13 @@ Byte 2..15   : 14 字节协议净荷（见下表，小端序）
 | `2` | 1 B | `version` | `uint8_t` | 固定 `0x01` |
 | `3..6` | 4 B | `dev_id` | `uint32_t` | CH592F 芯片唯一 ID 低 32 位（不可为 0） |
 | `7..8` | 2 B | `seq` | `uint16_t` | 每次新动作自增 1；同动作重发帧保持不变 |
-| `9` | 1 B | `cmd` | `uint8_t` | 指令码 `0x01..0x05` |
+| `9` | 1 B | `cmd` | `uint8_t` | 指令码 `0x01..0x05` / `0x10..0x16` / `0x20..0x27` |
 | `10` | 1 B | `arg` | `int8_t` | 旋转增量格数，非旋转指令填 `0` |
 | `11..13` | 3 B | `mic` | `uint8_t[3]` | 前 11 字节经 SipHash-2-4 计算后的低 24 位 |
 
 ### 3. 认证与去重机制
 - **MIC 认证**：使用标准 **SipHash-2-4**（密钥定义于 `ble_remote_proto.c`，发射端与接收端共用），计算前 11 字节的 64-bit 摘要并取低 24 位（小端）。接收端先校验 `company_id`、`version`、`dev_id != 0` 与 `MIC`，任一项不符立即丢弃。
-- **Seq 去重与重启自愈**：接收端每台设备独立使用 16-bit 符号差 `(int16_t)(seq - last_seq) > 0` 判断新帧（自动支持 `65535 -> 0` 回绕），同动作连发的多帧仅首次执行。若某已绑定设备静默超过 **2 秒**后发来 `seq ∈ [1..32]`（遥控器换电/重启重置计数），接收端自动重同步 `last_seq`，首帧即刻恢复响应；台灯重启后同样自动接受首帧同步。
+- **Seq 去重与重启自愈**：接收端每台设备独立使用 16-bit 无符号差 `diff = (uint16_t)(seq - last_seq)`，仅当 `diff != 0 && diff < 0x8000` 时判定为新帧（避免有符号溢出并自动支持 `65535 -> 0` 回绕），同动作连发的多帧仅首次执行。若某已绑定设备静默超过 **2 秒**后发来 `seq ∈ [1..32]`（遥控器换电/重启重置计数），接收端自动重同步 `last_seq`，首帧即刻恢复响应；台灯重启后同样自动接受首帧同步。
 
 ---
 
@@ -123,7 +123,7 @@ Byte 2..15   : 14 字节协议净荷（见下表，小端序）
 ## 六、Lampas 接收端与配对流程
 
 ### 1. ESP32-C3 接收参数（[`firmware/lamp-esp32c3/main/ble_remote.c`](../firmware/lamp-esp32c3/main/ble_remote.c)）
-- 协议栈：**NimBLE Observer**（仅开启 Observer 角色，关闭 Peripheral/Central/GATT，启用 `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y`）。
+- 协议栈：**NimBLE Observer**（开启 Observer 角色，启用 `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y`；因 ESP-IDF v5.4.1 NimBLE `ble_gap.c` 条件编译缺陷，保留默认角色并将 `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` 压至 `1`，运行时仅启动被动扫描）。
 - 扫描模式：**Passive Scan（被动扫描）**，`filter_duplicates = 0`，`interval = 40 ms`，`window = 17.5 ms`（约 44% 占空比，与 Wi-Fi 稳定共存，最长盲区 22.5 ms 保障连续旋转不漏帧）。
 
 ### 2. 多遥控器配对与解绑流程（最多 4 个）

@@ -11,11 +11,17 @@
 - **影响**：附近任何人拿到固件或仓库就能连上设备热点，控制灯、修改 WiFi 设置
 - **规避**：第一次构建前换成自己的 8~63 位密码，做法见 README「AP 密码」一节；不要用默认密码的固件长期运行
 
-### 局域网接口没有鉴权
+### 局域网接口没有鉴权（含未签名 OTA）
 
-- **是什么**：`/api/*` 和 WebSocket 不校验来源、不需要 token，也没有 HTTPS
-- **影响**：同一网段的任何设备都能控制灯、修改 WiFi 设置；浏览器里打开的任何网页也能向设备发请求（CSRF）。设备连上不可信网络时风险更高
+- **是什么**：`/api/*` 和 WebSocket 不校验来源、不需要 token，也没有 HTTPS；`/api/ota` 虽已强制校验 `Content-Type: application/octet-stream` 与自定义头 `X-Lampas-OTA: 1`（阻断跨站 `no-cors` 简单请求静默刷机），但固件本身没有数字签名校验（未启用 Secure Boot / Signed OTA）
+- **影响**：同一网段的任何设备都能控制灯、修改 WiFi 设置；若局域网攻击者主动携带上述请求头向 `/api/ota` 上传恶意 ESP32-C3 镜像，可完全接管设备并读取 NVS 中的 WiFi/MQTT 密码。浏览器里打开的其他网页仍可能向非 OTA 接口发起简单跨站请求（CSRF）
 - **规避**：只把设备接入可信局域网，不要在路由器上做端口映射或暴露到公网；不配网或开启「离线使用」可以减少暴露面。注意改热点密码只保护热点，不保护设备连上路由器后的局域网接口
+
+### BLE 无线遥控默认共享公开密钥且允许重启重同步
+
+- **是什么**：`firmware/common/ble_remote_proto.c` 中的默认 SipHash-2-4 密钥（`BLE_REMOTE_SIP_K0` / `BLE_REMOTE_SIP_K1`）以明文公开在仓库中，且 `dev_id` 与 `seq` 随无连接广播明文发送；同时为兼容遥控器换电/重启，静默 ≥2 秒后接受 `seq ∈ [1..32]` 的重同步
+- **影响**：蓝牙范围内的攻击者嗅探一帧即可获知 `dev_id`，使用默认公开密钥伪造任意控灯指令，或在静默 ≥2 秒后重放历史 `seq ∈ [1..32]` 合法帧
+- **规避**：对安全性有更高要求时，请在编译期为发射端与接收端同时通过 `-DBLE_REMOTE_SIP_K0=...ULL -DBLE_REMOTE_SIP_K1=...ULL` 覆写私有密钥（仍需留意 `seq ∈ [1..32]` 重同步窗口的重放边界）
 
 ## 已解决
 
@@ -60,6 +66,6 @@
 
 ### 硬件外设与 HTTP 层没有自动化测试
 
-- **是什么**：宿主机测试已覆盖纯逻辑层（`app_state`、`wifi_mgr`、`dns_answer`、`anim`、`oled_ui`、`ble_remote_proto`、`ha_mqtt_proto`、`cube_gesture`、`knob_logic`、`dim_ctrl`，共 736 项）；但 HTTP 路由、EC11 硬件中断、SSD1306 I²C 驱动与 LEDC PWM 输出没有自动化测试。
+- **是什么**：宿主机测试已覆盖纯逻辑层与 MCP 工具（`app_state`、`wifi_mgr`、`dns_answer`、`anim`、`oled_ui`、`ble_remote_proto`、`ha_mqtt_proto`、`cube_gesture`、`knob_logic`、`dim_ctrl`、`ec11`、`ota_validate`、`lampas_mcp`）；但 HTTP 路由、EC11 硬件中断、SSD1306 I²C 驱动与 LEDC PWM 输出没有自动化测试。
 - **影响**：涉及外设驱动或 HTTP 接口改动后仍需上机实测，回归风险高于纯逻辑层。
 - **规避**：改完按 README 和 `docs/usage-logic.md` 的操作路径上机验证；涉及 HTTP 改动时同步核对网页与 `/api/*`。
