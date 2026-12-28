@@ -18,8 +18,43 @@ import urllib.request
 
 BASE_URL = os.environ.get("LAMPAS_URL", "http://192.168.1.210").rstrip("/")
 TIMEOUT = 4.0
+SCAN_TIMEOUT = 10.0
+MAX_HTTP_RESP_BYTES = 65536
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26")
 HEX_ID_RE = re.compile(r"^[0-9A-Fa-f]{1,8}$")
+
+
+def validate_base_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"LAMPAS_URL 须为 http:// 或 https:// 地址，当前: {url!r}")
+    if parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"LAMPAS_URL 不得包含 query/fragment/userinfo，当前: {url!r}")
+    return url.rstrip("/")
+
+
+def _require_bool(val, field: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"{field} 必须为布尔值（true/false）")
+    return val
+
+
+def _require_int(val, field: str, lo: int, hi: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{field} 必须为整数")
+    if val < lo or val > hi:
+        raise ValueError(f"{field} 必须在 {lo}..{hi} 范围内")
+    return val
+
+
+def _require_str(val, field: str, min_len: int = 0, max_len: int | None = None) -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"{field} 必须为字符串")
+    if len(val) < min_len:
+        raise ValueError(f"{field} 长度不能小于 {min_len}")
+    if max_len is not None and len(val) > max_len:
+        raise ValueError(f"{field} 长度不能超过 {max_len}")
+    return val
 
 TOOLS = [
     {
@@ -186,6 +221,7 @@ TOOLS = [
                 "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "MQTT 端口（默认 1883）"},
                 "user": {"type": "string", "description": "MQTT 用户名"},
                 "pass": {"type": "string", "description": "MQTT 密码（留空则保留原密码）"},
+                "clear_pass": {"type": "boolean", "description": "设为 true 时清空已保存的 MQTT 密码（切回匿名 Broker）"},
                 "prefix": {"type": "string", "description": "HA Discovery 前缀（默认 homeassistant）"},
             },
             "additionalProperties": False,
@@ -212,8 +248,8 @@ TOOLS = [
 ]
 
 
-def http_json(method: str, path: str, body=None):
-    url = BASE_URL + path
+def http_json(method: str, path: str, body=None, timeout: float | None = None):
+    url = validate_base_url(BASE_URL) + path
     data = None
     headers = {}
     if body is not None:
@@ -221,8 +257,11 @@ def http_json(method: str, path: str, body=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=TIMEOUT if timeout is None else timeout) as resp:
+            raw = resp.read(MAX_HTTP_RESP_BYTES + 1)
+            if len(raw) > MAX_HTTP_RESP_BYTES:
+                raise RuntimeError(f"响应体超过 {MAX_HTTP_RESP_BYTES} 字节上限")
+            return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -267,6 +306,7 @@ def format_state(st: dict) -> dict:
 def call_tool(name: str, args: dict):
     if name == "lamp_get_state":
         st = format_state(http_json("GET", "/api/state"))
+        errors = {}
         for key, path in (
             ("presets", "/api/presets"),
             ("boot", "/api/boot"),
@@ -293,12 +333,14 @@ def call_tool(name: str, args: dict):
                     }
                 else:
                     st[key] = val
-            except Exception:
-                pass
+            except Exception as exc:
+                errors[key] = str(exc)
+        if errors:
+            st["errors"] = errors
         return st
 
     if name == "lamp_set_power":
-        on = 1 if args.get("on") else 0
+        on = 1 if _require_bool(args.get("on"), "on") else 0
         return format_state(http_json("POST", f"/api/master?on={on}"))
 
     if name == "lamp_set_yw":
@@ -309,28 +351,46 @@ def call_tool(name: str, args: dict):
         if not (has_y or has_w or has_y_on or has_w_on):
             raise ValueError("请至少传入 y、w、y_on 或 w_on 之一")
 
+        if has_y:
+            y_val = _require_int(args["y"], "y", 0, 100)
+        if has_w:
+            w_val = _require_int(args["w"], "w", 0, 100)
+        if has_y_on:
+            y_on = _require_bool(args["y_on"], "y_on")
+        if has_w_on:
+            w_on = _require_bool(args["w_on"], "w_on")
+        if has_y and has_y_on and ((y_val > 0 and not y_on) or (y_val == 0 and y_on)):
+            raise ValueError("y 与 y_on 语义矛盾")
+        if has_w and has_w_on and ((w_val > 0 and not w_on) or (w_val == 0 and w_on)):
+            raise ValueError("w 与 w_on 语义矛盾")
+
         cur = http_json("GET", "/api/state")
         swap = bool(cur.get("swap", False))
+        # 同时设双路亮度且不涉及单路开关时走原子端点，防止瞬间 (0,0) 触发关灯渐灭闪烁
+        if has_y and has_w and not has_y_on and not has_w_on:
+            p0, p1 = (w_val, y_val) if swap else (y_val, w_val)
+            return format_state(http_json("POST", f"/api/lamp?p0={p0}&p1={p1}"))
+
         y_idx, w_idx = (1, 0) if swap else (0, 1)
         st = cur
         if has_y or has_y_on:
             q = [f"idx={y_idx}"]
             if has_y:
-                q.append(f"pct={max(0, min(100, int(args['y'])))}")
+                q.append(f"pct={y_val}")
             if has_y_on:
-                q.append(f"on={1 if args['y_on'] else 0}")
+                q.append(f"on={1 if y_on else 0}")
             st = http_json("POST", "/api/lamp?" + "&".join(q))
         if has_w or has_w_on:
             q = [f"idx={w_idx}"]
             if has_w:
-                q.append(f"pct={max(0, min(100, int(args['w'])))}")
+                q.append(f"pct={w_val}")
             if has_w_on:
-                q.append(f"on={1 if args['w_on'] else 0}")
+                q.append(f"on={1 if w_on else 0}")
             st = http_json("POST", "/api/lamp?" + "&".join(q))
         return format_state(st)
 
     if name == "lamp_select_channel":
-        ch = str(args.get("channel", "")).upper()
+        ch = _require_str(args.get("channel"), "channel", 1, 8).upper()
         if ch not in ("Y", "W", "BOTH"):
             raise ValueError("channel 必须是 'Y'、'W' 或 'BOTH'")
         if ch == "BOTH":
@@ -358,48 +418,52 @@ def call_tool(name: str, args: dict):
         return {"saved": saved}
 
     if name == "lamp_set_options":
-        applied = {}
-        if "swap" in args:
-            v = 1 if args["swap"] else 0
-            http_json("POST", f"/api/swap?swap={v}")
-            applied["swap"] = bool(v)
-        if "oled_flip" in args:
-            v = 1 if args["oled_flip"] else 0
-            http_json("POST", f"/api/oled/flip?flip={v}")
-            applied["oled_flip"] = bool(v)
-        if "boot_style" in args:
-            v = int(args["boot_style"])
-            if v not in (0, 1, 2):
-                raise ValueError("boot_style 必须为 0、1 或 2")
-            http_json("POST", f"/api/oled/boot?style={v}")
-            applied["boot_style"] = v
+        # 先完成全字段严格校验再逐项下发，杜绝半生效
+        swap_v = _require_bool(args["swap"], "swap") if "swap" in args else None
+        flip_v = _require_bool(args["oled_flip"], "oled_flip") if "oled_flip" in args else None
+        bstyle_v = _require_int(args["boot_style"], "boot_style", 0, 2) if "boot_style" in args else None
+        osleep_v = None
         if "oled_sleep_sec" in args:
-            v = int(args["oled_sleep_sec"])
-            if v != 0 and (v < 5 or v > 3600):
+            osleep_v = _require_int(args["oled_sleep_sec"], "oled_sleep_sec", 0, 3600)
+            if osleep_v != 0 and osleep_v < 5:
                 raise ValueError("oled_sleep_sec 必须为 0（常亮）或 5..3600")
-            http_json("POST", f"/api/oled/sleep?sec={v}")
-            applied["oled_sleep_sec"] = v
-        if "boot_mode" in args:
-            v = int(args["boot_mode"])
-            if v not in (0, 1, 2):
-                raise ValueError("boot_mode 必须为 0、1 或 2")
-            http_json("POST", f"/api/boot?mode={v}")
-            applied["boot_mode"] = v
+        bmode_v = _require_int(args["boot_mode"], "boot_mode", 0, 2) if "boot_mode" in args else None
         name_payload = {}
         if "device_name" in args:
-            dn = str(args["device_name"]).strip()
+            dn = _require_str(args["device_name"], "device_name", 1, 21)
+            if not dn.strip():
+                raise ValueError("device_name 不能为空白")
             name_payload["device"] = dn
-            applied["device_name"] = dn
         if "ap_name" in args:
-            apn = str(args["ap_name"]).strip()
+            apn = _require_str(args["ap_name"], "ap_name", 0, 32)
             name_payload["ap"] = apn
-            applied["ap_name"] = apn
+        off_v = _require_bool(args["offline"], "offline") if "offline" in args else None
+
+        applied = {}
+        if swap_v is not None:
+            http_json("POST", f"/api/swap?swap={1 if swap_v else 0}")
+            applied["swap"] = swap_v
+        if flip_v is not None:
+            http_json("POST", f"/api/oled/flip?flip={1 if flip_v else 0}")
+            applied["oled_flip"] = flip_v
+        if bstyle_v is not None:
+            http_json("POST", f"/api/oled/boot?style={bstyle_v}")
+            applied["boot_style"] = bstyle_v
+        if osleep_v is not None:
+            http_json("POST", f"/api/oled/sleep?sec={osleep_v}")
+            applied["oled_sleep_sec"] = osleep_v
+        if bmode_v is not None:
+            http_json("POST", f"/api/boot?mode={bmode_v}")
+            applied["boot_mode"] = bmode_v
         if name_payload:
             http_json("POST", "/api/name", body=name_payload)
-        if "offline" in args:
-            off = bool(args["offline"])
-            http_json("POST", "/api/net", body={"offline": off})
-            applied["offline"] = off
+            if "device" in name_payload:
+                applied["device_name"] = name_payload["device"]
+            if "ap" in name_payload:
+                applied["ap_name"] = name_payload["ap"]
+        if off_v is not None:
+            http_json("POST", "/api/net", body={"offline": off_v})
+            applied["offline"] = off_v
         if not applied:
             raise ValueError("请至少传入一个要修改的选项字段")
         res = format_state(http_json("GET", "/api/state"))
@@ -411,13 +475,13 @@ def call_tool(name: str, args: dict):
         if act == "pair":
             return http_json("POST", "/api/remote/pair")
         if act == "unbind":
-            rid = str(args.get("id", "")).strip()
-            if rid:
-                if not HEX_ID_RE.match(rid):
-                    raise ValueError("id 须为 1~8 位十六进制设备 ID")
-                qs = urllib.parse.urlencode({"id": rid.upper()})
-                return http_json("POST", f"/api/remote/unbind?{qs}")
-            return http_json("POST", "/api/remote/unbind")
+            if "id" not in args or args["id"] is None:
+                return http_json("POST", "/api/remote/unbind")
+            rid = _require_str(args["id"], "id", 1, 8)
+            if not HEX_ID_RE.match(rid) or int(rid, 16) == 0:
+                raise ValueError("id 须为非零 1~8 位十六进制设备 ID")
+            qs = urllib.parse.urlencode({"id": rid.upper()})
+            return http_json("POST", f"/api/remote/unbind?{qs}")
         if act == "set_config":
             cfg = args.get("config")
             if not isinstance(cfg, dict) or not cfg:
@@ -427,6 +491,12 @@ def call_tool(name: str, args: dict):
 
     if name == "lamp_set_ha_mqtt":
         payload = {k: args[k] for k in ("enabled", "host", "port", "user", "pass", "prefix") if k in args}
+        if "enabled" in payload:
+            payload["enabled"] = _require_bool(payload["enabled"], "enabled")
+        if "port" in payload:
+            payload["port"] = _require_int(payload["port"], "port", 1, 65535)
+        if "clear_pass" in args:
+            payload["clearPass"] = _require_bool(args["clear_pass"], "clear_pass")
         if not payload:
             raise ValueError("请至少传入一个 HA MQTT 配置字段")
         return http_json("POST", "/api/ha", body=payload)
@@ -443,7 +513,7 @@ def call_tool(name: str, args: dict):
         raise ValueError("action 必须为 'export' 或 'import'")
 
     if name == "lamp_scan_wifi":
-        return {"aps": http_json("GET", "/api/scan")}
+        return {"aps": http_json("GET", "/api/scan", timeout=SCAN_TIMEOUT)}
 
     raise ValueError(f"Unknown tool: {name}")
 
@@ -455,11 +525,23 @@ def send(obj: dict):
 
 def handle(req: dict):
     req_id = req.get("id")
-    method = req.get("method", "")
-    params = req.get("params") or {}
+    method = req.get("method")
+    if not isinstance(method, str):
+        if req_id is not None:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request: method must be string"}})
+        return
+    raw_params = req.get("params")
+    if raw_params is None:
+        params = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        if req_id is not None:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expect object"}})
+        return
 
     if method == "initialize":
-        client_ver = params.get("protocolVersion") if isinstance(params, dict) else None
+        client_ver = params.get("protocolVersion")
         proto_ver = client_ver if client_ver in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[-1]
         send({
             "jsonrpc": "2.0",
@@ -485,7 +567,21 @@ def handle(req: dict):
 
     if method == "tools/call":
         tname = params.get("name", "")
-        targs = params.get("arguments") or {}
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            targs = {}
+        elif isinstance(raw_args, dict):
+            targs = raw_args
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": "Lampas 调用失败: arguments 必须为对象"}],
+                    "isError": True,
+                },
+            })
+            return
         try:
             res = call_tool(tname, targs)
             send({
@@ -496,7 +592,7 @@ def handle(req: dict):
                     "isError": False,
                 },
             })
-        except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError, OSError) as exc:
+        except Exception as exc:
             send({
                 "jsonrpc": "2.0",
                 "id": req_id,
